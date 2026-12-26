@@ -67,7 +67,7 @@
   "dependencies": {
     "character-entities": "2.0.2",
     "imapflow": "1.7.8",
-    "nodemailer": "^10.6.10",
+    "nodemailer": "^11.1.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
