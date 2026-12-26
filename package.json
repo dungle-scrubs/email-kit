@@ -28,7 +28,7 @@
     "node": ">=24.12"
   },
   "bin": {
-    "email": "./dist/cli.js"
+    "email": "dist/cli.js"
   },
   "exports": {
     ".": {
