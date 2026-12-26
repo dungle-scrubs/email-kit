@@ -73,7 +73,7 @@
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
     "@tanstack/oracles": "^0.0.8",
-    "@types/node": "^24.19.5",
+    "@types/node": "^26.6.12",
     "fast-check": "^4.11.1",
     "lefthook": "^2.3.3",
     "tsdown": "^0.23.11",
