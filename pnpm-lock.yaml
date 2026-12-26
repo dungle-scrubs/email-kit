@@ -25,8 +25,8 @@ importers:
         specifier: ^2.6.12
         version: 2.6.12
       '@tanstack/oracles':
-        specifier: ^0.0.8
-        version: 0.0.8(fast-check@4.11.1)(vitest@5.1.2(@types/node@24.19.5)(vite@8.4.5(@types/node@24.19.5)))
+        specifier: ^0.0.9
+        version: 0.0.9(fast-check@4.11.1)(vitest@5.1.2(@types/node@24.19.5)(vite@8.4.5(@types/node@24.19.5)))
       '@types/node':
         specifier: ^24.19.5
         version: 24.19.5
@@ -240,8 +240,8 @@ packages:
   '@rolldown/pluginutils@1.1.2':
     resolution: {integrity: sha512-9r1cDtD0TxNBF9lVoW3Xj29xy+K+6581w4SN++wpqCDp+PG7i6hL1iU6H3pxy0ULkApALahn4s8uvN/AsKAIWA==}
 
-  '@tanstack/oracles@0.0.8':
-    resolution: {integrity: sha512-T4qeNCMoXS3Avjkqxu4fRPrNvLZqcVXMw9sI4N+bC2Y0iFw2MGH7RPNktZChDvEhhVWTD7xmFP01/7LATlOmdw==}
+  '@tanstack/oracles@0.0.9':
+    resolution: {integrity: sha512-tOtLbKKrCsSumHrDR4Crl3KKA13JYkjVJn6g+ASIuqkG5YzyEneu53JdF5m1Eh3W2jN8N8B1nmdaACtxvRguRw==}
     engines: {node: '>=20'}
     hasBin: true
     peerDependencies:
@@ -1067,7 +1067,7 @@ snapshots:
 
   '@rolldown/pluginutils@1.1.2': {}
 
-  '@tanstack/oracles@0.0.8(fast-check@4.11.1)(vitest@5.1.2(@types/node@24.19.5)(vite@8.4.5(@types/node@24.19.5)))':
+  '@tanstack/oracles@0.0.9(fast-check@4.11.1)(vitest@5.1.2(@types/node@24.19.5)(vite@8.4.5(@types/node@24.19.5)))':
     dependencies:
       fast-check: 4.11.1
       vitest: 5.1.2(@types/node@24.19.5)(vite@8.4.5(@types/node@24.19.5))
