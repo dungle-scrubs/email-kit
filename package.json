@@ -1,0 +1,83 @@
+{
+  "name": "@dungle-scrubs/email",
+  "version": "0.11.0",
+  "description": "Read mail and prepare drafts from one command line and typed client.",
+  "keywords": [
+    "email",
+    "imap",
+    "jmap",
+    "smtp",
+    "fastmail",
+    "icloud",
+    "himalaya",
+    "cli"
+  ],
+  "license": "MIT",
+  "author": "Kevin Frilot",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dungle-scrubs/email-kit.git"
+  },
+  "homepage": "https://github.com/dungle-scrubs/email-kit#readme",
+  "bugs": {
+    "url": "https://github.com/dungle-scrubs/email-kit/issues"
+  },
+  "type": "module",
+  "packageManager": "pnpm@11.9.0",
+  "engines": {
+    "node": ">=24.12"
+  },
+  "bin": {
+    "email": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./imap": {
+      "types": "./dist/imap.d.ts",
+      "default": "./dist/imap.js"
+    },
+    "./jmap": {
+      "types": "./dist/jmap.d.ts",
+      "default": "./dist/jmap.js"
+    },
+    "./mime": {
+      "types": "./dist/mime.d.ts",
+      "default": "./dist/mime.js"
+    },
+    "./smtp": {
+      "types": "./dist/smtp.d.ts",
+      "default": "./dist/smtp.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "prepare": "tsdown",
+    "lint": "biome check .",
+    "typecheck": "tsc --noEmit",
+    "test": "tsdown --logLevel warn && vitest run",
+    "oracle": "oracle-gaps --package . --config vitest.oracle.config.ts --source src/rules/quote.ts,src/rules/reply.ts,src/rules/thread.ts --seed 718",
+    "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm oracle"
+  },
+  "dependencies": {
+    "character-entities": "2.0.2",
+    "imapflow": "1.7.8",
+    "nodemailer": "^10.6.10",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "@tanstack/oracles": "^0.0.8",
+    "@types/node": "^24.19.5",
+    "fast-check": "^4.11.1",
+    "lefthook": "^2.3.3",
+    "tsdown": "^0.23.11",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}
