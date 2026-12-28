@@ -1,5 +1,5 @@
 {
   "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
-  "files": { "includes": ["**/*.ts", "**/*.json"] },
+  "files": { "includes": ["**/*.ts", "**/*.json", "!.release-please-manifest.json"] },
   "formatter": { "indentStyle": "space", "lineWidth": 100 }
 }
