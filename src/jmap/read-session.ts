@@ -84,7 +84,7 @@ export interface JmapReadOnlySession {
   raw(id: string): Promise<Buffer | null>;
   /** The first calendar part's text, at most 256 KB; null when there is none. */
   calendarText(id: string): Promise<string | null>;
-  /** What changed since `sinceState`, following every page. */
+  /** What changed since `sinceState`, following every page; so many pages that listing again costs less is a reset. */
   emailChanges(sinceState: string): Promise<JmapChanges>;
   /** Waits for the server to push a change, at most `deadlineMs`. */
   waitForChange(bounds: { readonly deadlineMs: number }): Promise<"changed" | "deadline">;
@@ -95,6 +95,8 @@ const PLAIN_MAX = 64 * 1024;
 const HTML_MAX = 256 * 1024;
 const CALENDAR_MAX = 256 * 1024;
 const CHANGES_PAGE = 500;
+/** Past this many pages of changes a full re-list costs less. */
+const CHANGES_PAGES_MAX = 100;
 const GET_PAGE = 500;
 
 interface BodyPart {
@@ -224,6 +226,7 @@ export async function openJmapReadOnly(
     options.timeoutMs ?? 30_000,
   );
   const accountId = transport.accountId;
+  const getPage = Math.min(GET_PAGE, transport.maxObjectsInGet ?? GET_PAGE);
 
   const getEmails = async (
     ids: readonly string[],
@@ -231,9 +234,9 @@ export async function openJmapReadOnly(
     extra: Record<string, unknown> = {},
   ): Promise<Record<string, unknown>[]> => {
     const found: Record<string, unknown>[] = [];
-    for (let i = 0; i < ids.length; i += GET_PAGE) {
+    for (let i = 0; i < ids.length; i += getPage) {
       const responses = await transport.call([
-        ["Email/get", { accountId, ids: ids.slice(i, i + GET_PAGE), properties, ...extra }, "g"],
+        ["Email/get", { accountId, ids: ids.slice(i, i + getPage), properties, ...extra }, "g"],
       ]);
       found.push(...list(response(responses, "Email/get").list));
     }
@@ -264,7 +267,7 @@ export async function openJmapReadOnly(
       const updated = new Set<string>();
       const destroyed = new Set<string>();
       let state = sinceState;
-      for (;;) {
+      for (let pages = 1; ; pages += 1) {
         let responses: readonly MethodResponse[];
         try {
           responses = await transport.call([
@@ -284,8 +287,11 @@ export async function openJmapReadOnly(
           updated.delete(id);
           destroyed.add(id);
         }
+        const before = state;
         state = text(page.newState) ?? state;
         if (page.hasMoreChanges !== true) break;
+        if (state === before) throw new JmapError("Email/changes has more but does not move on");
+        if (pages === CHANGES_PAGES_MAX) return { kind: "reset", newState: await emailState() };
       }
       return {
         created: [...created],

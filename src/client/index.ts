@@ -321,6 +321,8 @@ class Client implements EmailClient {
   readonly #attempts: Attempts;
   readonly #himalaya: Himalaya;
   readonly #sender: Himalaya;
+  /** Sends still waiting for Fastmail, so a second ask gets the first one's answer. */
+  readonly #sending = new Map<string, Promise<Result<Sent>>>();
   readonly #settings: Settings;
   readonly #settleMs: number;
 
@@ -559,6 +561,20 @@ class Client implements EmailClient {
     if (account.value.provider !== "fastmail" || account.value.sendCredential === undefined)
       return fail("not-set-up", `${name} has no key that may send. Nothing was sent.`);
     const { address } = account.value;
+    // By address, as the attempts are: two names can stand for one mailbox.
+    const key = JSON.stringify([address.toLowerCase(), id]);
+    const underway = this.#sending.get(key);
+    if (underway) return await underway;
+    const sending = this.#sendOnce(name, address, id);
+    this.#sending.set(key, sending);
+    try {
+      return await sending;
+    } finally {
+      this.#sending.delete(key);
+    }
+  }
+
+  async #sendOnce(name: string, address: string, id: string): Promise<Result<Sent>> {
     const earlier = await this.#attempts.started(address, id);
     if (earlier !== null) return await this.#settle(name, address, id, earlier);
 

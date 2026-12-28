@@ -284,6 +284,25 @@ minted purge record id, as the IMAP purge session does.
 `findJmapPurgeViolation` allows the read-only set plus one `Email/set` whose
 `destroy` lists one id.
 
+`openJmapSend` sends one message on a token that may send; it does not open on
+one that may not. `send(message, { saveSent, beforeSubmit })` uploads the
+files, then makes the message and submits it in one request. The server moves
+that message to Sent, or destroys it when `saveSent` is false, so there is
+never a second copy. It answers one of these:
+
+- `accepted`: the server took it. `filed` is false when its copy stayed in Drafts.
+- `rejected`: nothing was sent. `reason` is a JMAP error type, `unknown`,
+  `no-identity`, `no-drafts-mailbox`, `no-sent-mailbox`, or what
+  `beforeSubmit` answered. The draft a refused submission leaves is removed.
+- `uncertain`: the answer was lost, or does not say for certain that nothing
+  was sent, as with `serverFail` or a bare HTTP status. The message may be on
+  its way. Do not send it again without asking a person.
+
+It rejects when something fails before the send, and nothing was sent then.
+`findJmapSendViolation` allows the read-only set, `Identity/get`, uploads, one
+message made and submitted in one request, and one message destroyed after
+that. The submission may not name recipients of its own.
+
 `@dungle-scrubs/email/mime` has the helpers the read-only session uses to pick
 and decode the text of a message.
 

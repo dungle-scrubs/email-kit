@@ -17,6 +17,7 @@ export class JmapError extends Error {
 }
 
 export const MAIL = "urn:ietf:params:jmap:mail";
+export const SUBMISSION = "urn:ietf:params:jmap:submission";
 const CORE = "urn:ietf:params:jmap:core";
 
 interface SessionResource {
@@ -24,18 +25,50 @@ interface SessionResource {
   readonly apiUrl: string;
   readonly downloadUrl: string;
   readonly eventSourceUrl: string | null;
+  /** The most ids one `/get` may ask for; null when the server names no limit. */
+  readonly maxObjectsInGet: number | null;
+  readonly maySubmit: boolean;
+  readonly uploadUrl: string | null;
 }
 
 export type MethodCall = readonly [name: string, args: Record<string, unknown>, callId: string];
 export type MethodResponse = readonly [name: string, args: Record<string, unknown>, callId: string];
 
+/**
+ * What became of a request whose loss matters. `refused`: JMAP itself
+ * turned the whole request down before it ran any of it. `unknown`:
+ * anything else, a bare status or a redirect included, which can come from
+ * a proxy after the server did all of it.
+ */
+export type SubmitAnswer =
+  /** Every method's answer in order, a method's `error` included. */
+  | { readonly kind: "answered"; readonly responses: readonly MethodResponse[] }
+  | { readonly kind: "refused"; readonly reason: string }
+  | { readonly kind: "unknown" };
+
 export interface Transport {
   readonly accountId: string;
+  /** The most ids one `/get` may ask for; null when the server names no limit. */
+  readonly maxObjectsInGet: number | null;
+  /** Whether the token may submit mail for this account. */
+  readonly maySubmit: boolean;
   call(calls: readonly MethodCall[]): Promise<readonly MethodResponse[]>;
   download(blobId: string, type: string): Promise<Buffer | null>;
   /** Resolves true on the first state event, false at the deadline. */
   events(types: readonly string[], deadlineMs: number): Promise<boolean>;
+  /** Sends the calls once and never rejects: what is not known is said. */
+  submit(calls: readonly MethodCall[]): Promise<SubmitAnswer>;
+  /** Stores bytes at the server and resolves with their blob id. */
+  upload(bytes: Uint8Array, type: string, deadlineMs: number): Promise<string>;
   close(): void;
+}
+
+/** The problem types that say a request was turned down before it ran (RFC 8620 section 3.6.1). */
+const NOT_RUN = /^urn:ietf:params:jmap:error:(limit|notJSON|notRequest|unknownCapability)$/;
+
+/** An error type as RFC 8620 spells one; any other text could quote mail, so it is not repeated. */
+function errorType(type: unknown): string {
+  return typeof type === "string" && /^[A-Za-z]{1,40}$/.test(type) ? type : "unknown";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -51,11 +84,16 @@ function strings(value: unknown): string[] {
 }
 
 /** What the sink hears for one method call. */
-export function recordCall(name: string, args: Record<string, unknown>): JmapCall {
-  const ids = [...strings(args.ids), ...strings(args.destroy)];
+export function recordCall(name: string, args: Record<string, unknown>, request = 1): JmapCall {
+  const ids = [
+    ...strings(args.ids),
+    ...strings(args.destroy),
+    ...strings(args.onSuccessDestroyEmail),
+  ];
   const patch: [string, string, true | null | "other"][] = [];
-  if (isRecord(args.update)) {
-    for (const [id, changes] of Object.entries(args.update)) {
+  for (const update of [args.update, args.onSuccessUpdateEmail]) {
+    if (!isRecord(update)) continue;
+    for (const [id, changes] of Object.entries(update)) {
       ids.push(id);
       if (!isRecord(changes)) continue;
       for (const [key, value] of Object.entries(changes)) {
@@ -63,8 +101,16 @@ export function recordCall(name: string, args: Record<string, unknown>): JmapCal
       }
     }
   }
-  if (isRecord(args.create)) ids.push(...Object.keys(args.create));
-  return { args: Object.keys(args).sort(), ids, kind: "method", name, patch };
+  const made: [string, string[]][] = [];
+  if (isRecord(args.create)) {
+    for (const [id, record] of Object.entries(args.create)) {
+      ids.push(id);
+      made.push([id, isRecord(record) ? Object.keys(record).sort() : []]);
+      // The message a submission sends, so a law can tell which one it is.
+      if (isRecord(record) && "emailId" in record) ids.push(...strings([record.emailId]));
+    }
+  }
+  return { args: Object.keys(args).sort(), ids, kind: "method", made, name, patch, request };
 }
 
 function fill(template: string, values: Readonly<Record<string, string>>): string {
@@ -82,18 +128,57 @@ function parseSession(body: unknown): SessionResource {
   if (!isRecord(body.capabilities) || !isRecord(body.capabilities[CORE])) {
     throw new JmapError("the session lacks the core capability");
   }
+  // RFC 8620 section 2: what an account may do is in its own capabilities;
+  // `primaryAccounts` only names a default.
+  const accounts = isRecord(body.accounts) ? body.accounts : {};
+  const own = Object.hasOwn(accounts, primary) ? accounts[primary] : undefined;
+  const able = isRecord(own) ? own.accountCapabilities : undefined;
+  const { maxObjectsInGet } = body.capabilities[CORE];
   return {
     accountId: primary,
     apiUrl: body.apiUrl,
     downloadUrl: body.downloadUrl,
     eventSourceUrl: typeof body.eventSourceUrl === "string" ? body.eventSourceUrl : null,
+    maxObjectsInGet:
+      typeof maxObjectsInGet === "number" &&
+      Number.isSafeInteger(maxObjectsInGet) &&
+      maxObjectsInGet > 0
+        ? maxObjectsInGet
+        : null,
+    maySubmit: SUBMISSION in body.capabilities && isRecord(able) && SUBMISSION in able,
+    uploadUrl: typeof body.uploadUrl === "string" ? body.uploadUrl : null,
   };
+}
+
+/** The method answers of an API body, each as it came; throws when it is not one. */
+function responsesOf(body: unknown): readonly unknown[] {
+  if (!isRecord(body) || !Array.isArray(body.methodResponses)) {
+    throw new JmapError("the API answer has no methodResponses");
+  }
+  return body.methodResponses;
+}
+
+function parseResponse(entry: unknown): MethodResponse {
+  if (!Array.isArray(entry) || typeof entry[0] !== "string" || !isRecord(entry[1])) {
+    throw new JmapError("a method response is malformed");
+  }
+  return [entry[0], entry[1], String(entry[2] ?? "")];
+}
+
+/** The same, for an answer that must say which call it answers. */
+function parseMatched(entry: unknown): MethodResponse {
+  if (!Array.isArray(entry) || typeof entry[2] !== "string") {
+    throw new JmapError("a method response names no call");
+  }
+  return parseResponse(entry);
 }
 
 export async function openTransport(
   account: JmapAccount,
   sink: JmapCallSink,
   timeoutMs: number,
+  /** What the session's calls need beyond mail. */
+  capabilities: readonly string[] = [],
 ): Promise<Transport> {
   const open = new Set<AbortController>();
   const headers = (): Record<string, string> => ({
@@ -123,34 +208,87 @@ export async function openTransport(
     return parseSession(await response.json());
   });
 
+  const using = [CORE, MAIL, ...capabilities];
+  let requests = 0;
+  const post = <T>(
+    calls: readonly MethodCall[],
+    init: RequestInit,
+    read: (response: Response) => Promise<T>,
+  ): Promise<T> => {
+    requests += 1;
+    for (const [name, args] of calls) sink(recordCall(name, args, requests));
+    return exchange(
+      session.apiUrl,
+      {
+        ...init,
+        body: JSON.stringify({ methodCalls: calls, using }),
+        headers: { ...headers(), "content-type": "application/json" },
+        method: "POST",
+      },
+      read,
+    );
+  };
+
   return {
     accountId: session.accountId,
+    maxObjectsInGet: session.maxObjectsInGet,
+    maySubmit: session.maySubmit,
     async call(calls) {
-      for (const [name, args] of calls) sink(recordCall(name, args));
-      const body = await exchange(
-        session.apiUrl,
+      const body = await post(calls, {}, async (response): Promise<unknown> => {
+        if (!response.ok) throw new JmapError(`the API answered ${response.status}`);
+        return response.json();
+      });
+      return responsesOf(body).map((entry) => {
+        const response = parseResponse(entry);
+        if (response[0] === "error") {
+          throw new JmapError(`method error ${errorType(response[1].type)}`);
+        }
+        return response;
+      });
+    },
+    async submit(calls) {
+      try {
+        // A redirect could post the calls a second time, so none is followed.
+        return await post(calls, { redirect: "error" }, async (response): Promise<SubmitAnswer> => {
+          const body: unknown = await response.json();
+          if (response.ok) {
+            return { kind: "answered", responses: responsesOf(body).map(parseMatched) };
+          }
+          const turnedDown = response.status >= 400 && response.status < 500;
+          const problem =
+            turnedDown && isRecord(body) && typeof body.type === "string"
+              ? NOT_RUN.exec(body.type)?.[1]
+              : undefined;
+          return problem === undefined ? { kind: "unknown" } : { kind: "refused", reason: problem };
+        });
+      } catch {
+        return { kind: "unknown" };
+      }
+    },
+    async upload(bytes, type, deadlineMs) {
+      if (session.uploadUrl === null) throw new JmapError("the server takes no uploads");
+      sink({ kind: "upload" });
+      return exchange(
+        fill(session.uploadUrl, { accountId: session.accountId }),
         {
-          body: JSON.stringify({ methodCalls: calls, using: [CORE, MAIL] }),
-          headers: { ...headers(), "content-type": "application/json" },
+          body: new Uint8Array(bytes),
+          headers: { ...headers(), "content-type": type },
           method: "POST",
         },
-        async (response): Promise<unknown> => {
-          if (!response.ok) throw new JmapError(`the API answered ${response.status}`);
-          return response.json();
+        async (response) => {
+          if (!response.ok) throw new JmapError(`an upload answered ${response.status}`);
+          const stored: unknown = await response.json();
+          if (!isRecord(stored) || typeof stored.blobId !== "string") {
+            throw new JmapError("an upload answer names no blob");
+          }
+          if (stored.accountId !== session.accountId) {
+            throw new JmapError("an upload went to another account");
+          }
+          if (stored.size !== bytes.length) throw new JmapError("an upload arrived incomplete");
+          return stored.blobId;
         },
+        deadlineMs,
       );
-      if (!isRecord(body) || !Array.isArray(body.methodResponses)) {
-        throw new JmapError("the API answer has no methodResponses");
-      }
-      return body.methodResponses.map((entry): MethodResponse => {
-        if (!Array.isArray(entry) || typeof entry[0] !== "string" || !isRecord(entry[1])) {
-          throw new JmapError("a method response is malformed");
-        }
-        if (entry[0] === "error") {
-          throw new JmapError(`method error ${String(entry[1].type ?? "unknown")}`);
-        }
-        return [entry[0], entry[1], String(entry[2] ?? "")];
-      });
     },
     async download(blobId, type) {
       sink({ kind: "download" });

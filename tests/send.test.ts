@@ -5,7 +5,7 @@ import { openEmail } from "../src/client/index.ts";
 import { type Letter, own, sample, sarah, value } from "./sample.ts";
 
 /** What Fastmail does with a submission, and whether its answer arrives. */
-type Server = "broken" | "canceled" | "deaf" | "lost" | "refuses" | "sends";
+type Server = "broken" | "canceled" | "deaf" | "lost" | "refuses" | "refuses late" | "sends";
 
 /**
  * A stand-in for Fastmail's side. It keeps every submission it took in, so a
@@ -46,7 +46,8 @@ if (line.includes("jmap submission") || line.includes("jmap identity"))
 if (line.includes("jmap identity get"))
   say({ identities: [{ email: "other@work.example", id: "I0" }, { email: ${JSON.stringify(own)}, id: "I1" }] });
 if (line.includes("jmap submission create")) {
-  if (mode === "refuses")
+  if (mode === "refuses late") Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+  if (mode.startsWith("refuses"))
     say({ refusal: { code: null, message: "Too many recipients", reason: "tooManyRecipients", status: null } });
   if (mode === "deaf") process.exit(1);
   const undoStatus = mode === "canceled" ? "canceled" : "final";
@@ -110,7 +111,9 @@ test("a draft goes out once, as its own address, and moves to Sent", async () =>
 test("asking again never sends again, even after a restart", async () => {
   const { draft, email, restart, submitted } = await fastmail("sends");
   const request = await draft();
-  const many = await Promise.all([1, 2, 3, 4].map(() => email.send(request)));
+  // Another program with its own client may ask at the same moment.
+  const other = await restart();
+  const many = await Promise.all([email, email, other, other].map((one) => one.send(request)));
   expect(many.filter((result) => result.ok).length).toBeGreaterThan(0);
   expect((await (await restart()).send(request)).ok).toBe(true);
   expect((await email.send({ ...request, account: "again" })).ok).toBe(true);
@@ -148,7 +151,8 @@ test("a refused draft was not sent and can be sent later", async () => {
 });
 
 test("asking twice at once about a refused draft says nothing was sent", async () => {
-  const { draft, email } = await fastmail("refuses");
+  // Late, so the second ask cannot be answered by looking a few times.
+  const { draft, email } = await fastmail("refuses late");
   const request = await draft();
   for (const result of await Promise.all([email.send(request), email.send(request)]))
     expect(result).toMatchObject({ error: { code: "failed" } });

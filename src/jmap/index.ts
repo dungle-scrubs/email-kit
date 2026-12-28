@@ -22,4 +22,14 @@ export { openJmapReadOnly } from "./read-session.ts";
 export { findJmapSeenViolation } from "./seen-audit.ts";
 export type { JmapSeenSession, JmapSeenSessionFactory } from "./seen-session.ts";
 export { openJmapSeen } from "./seen-session.ts";
+export { findJmapSendViolation } from "./send-audit.ts";
+export type {
+  JmapSendAddress,
+  JmapSendAttachment,
+  JmapSendMessage,
+  JmapSendOutcome,
+  JmapSendSession,
+  JmapSendSessionFactory,
+} from "./send-session.ts";
+export { openJmapSend } from "./send-session.ts";
 export { JmapError } from "./transport.ts";
