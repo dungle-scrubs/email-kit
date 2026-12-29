@@ -342,13 +342,18 @@ test("a request over TLS is not redirected to an address without it", async () =
   transport.close();
 });
 
-test("an API call follows no redirect", async () => {
+test("neither an API call nor an upload follows a redirect", async () => {
   const api = "https://jmap.example.test/api";
-  const asked = stubServer({}, { [api]: "https://jmap.example.test/api2" });
+  const upload = "https://jmap.example.test/u/a1";
+  const elsewhere = "https://jmap.example.test/elsewhere";
+  const asked = stubServer({}, { [api]: elsewhere, [upload]: elsewhere });
   const transport = await openTransport(account(TLS_URL), () => {}, 1000);
-  await expect(transport.call([["Mailbox/get", { accountId: "a1" }, "m"]])).rejects.toThrow();
-  await expect(transport.upload(new Uint8Array([1]), "text/plain", 1000)).rejects.toThrow();
-  expect(asked.map(({ url }) => url)).toEqual([TLS_URL, api, "https://jmap.example.test/u/a1"]);
+  const refused = "fetch failed";
+  await expect(transport.call([["Mailbox/get", { accountId: "a1" }, "m"]])).rejects.toThrow(
+    refused,
+  );
+  await expect(transport.upload(new Uint8Array([1]), "text/plain", 1000)).rejects.toThrow(refused);
+  expect(asked.map(({ url }) => url)).toEqual([TLS_URL, api, upload]);
   transport.close();
 });
 
