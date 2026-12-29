@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.1](https://github.com/dungle-scrubs/email-kit/compare/email-v0.13.0...email-v0.13.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **jmap:** keep a TLS session on addresses that use TLS ([#17](https://github.com/dungle-scrubs/email-kit/issues/17)) ([f7b24e9](https://github.com/dungle-scrubs/email-kit/commit/f7b24e96f0a3e548ad24be09d62ed33e69f5fa99))
+
 ## [0.13.0](https://github.com/dungle-scrubs/email-kit/compare/email-v0.12.0...email-v0.13.0) (2026-12-29)
 
 
