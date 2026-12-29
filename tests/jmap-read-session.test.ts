@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import {
   findJmapReadOnlyViolation,
   type JmapAccount,
@@ -12,6 +12,7 @@ let server: FakeServer | undefined;
 afterEach(async () => {
   await server?.close();
   server = undefined;
+  vi.unstubAllGlobals();
 });
 
 function account(sessionUrl: string): JmapAccount {
@@ -234,3 +235,43 @@ test("the call record keeps ids and patch keys but no content", () => {
   expect(JSON.stringify(call)).not.toContain("Invented private subject");
   expect(JSON.stringify(call)).not.toContain("x@example.test");
 });
+
+const TLS_SESSION = {
+  accounts: { a1: { accountCapabilities: { "urn:ietf:params:jmap:mail": {} } } },
+  apiUrl: "https://jmap.example.test/api",
+  capabilities: { "urn:ietf:params:jmap:core": {}, "urn:ietf:params:jmap:mail": {} },
+  downloadUrl: "https://jmap.example.test/d/{accountId}/{blobId}/{name}?type={type}",
+  eventSourceUrl: "HTTPS://jmap.example.test/events?types={types}",
+  primaryAccounts: { "urn:ietf:params:jmap:mail": "a1" },
+  uploadUrl: "https://jmap.example.test/u/{accountId}",
+};
+
+/** Answers every request with the session above, changed, and records where each went. */
+function stubSession(changes: Readonly<Record<string, string>>): string[] {
+  const asked: string[] = [];
+  vi.stubGlobal("fetch", async (url: string) => {
+    asked.push(url);
+    return Response.json({ ...TLS_SESSION, ...changes });
+  });
+  return asked;
+}
+
+test("opens a session over TLS whose addresses all use TLS", async () => {
+  stubSession({});
+  const session = await openJmapReadOnly(account("https://jmap.example.test/session"), {
+    sink: () => {},
+  });
+  expect(session.accountId).toBe("a1");
+  await session.close();
+});
+
+test.each(["apiUrl", "downloadUrl", "eventSourceUrl", "uploadUrl"])(
+  "refuses a session over TLS whose %s goes without it",
+  async (name) => {
+    const asked = stubSession({ [name]: "http://jmap.example.test/plain" });
+    await expect(
+      openJmapReadOnly(account("https://jmap.example.test/session"), { sink: () => {} }),
+    ).rejects.toThrow("the session names an address without TLS");
+    expect(asked).toEqual(["https://jmap.example.test/session"]);
+  },
+);

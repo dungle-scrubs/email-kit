@@ -253,6 +253,9 @@ const session = await openJmapReadOnly(
 );
 ```
 
+A session opened over `https` refuses to go on when the server's answer names
+an API, download, upload or push address that is not `https`.
+
 The sink hears every call before it is sent: method names, argument names,
 ids and patch keys, never addresses or text. `findJmapReadOnlyViolation`
 checks that record and returns the first call outside the read-only set, or

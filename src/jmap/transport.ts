@@ -119,9 +119,21 @@ function fill(template: string, values: Readonly<Record<string, string>>): strin
   );
 }
 
-function parseSession(body: unknown): SessionResource {
+function isTls(address: string): boolean {
+  return /^https:\/\//i.test(address);
+}
+
+/** Reads the session. One that came over TLS may name only addresses that use TLS too. */
+function parseSession(body: unknown, sessionUrl: string): SessionResource {
   if (!isRecord(body) || typeof body.apiUrl !== "string" || typeof body.downloadUrl !== "string") {
     throw new JmapError("the session resource has no apiUrl or downloadUrl");
+  }
+  const addresses = [body.apiUrl, body.downloadUrl, body.eventSourceUrl, body.uploadUrl];
+  if (
+    isTls(sessionUrl) &&
+    addresses.some((address) => typeof address === "string" && !isTls(address))
+  ) {
+    throw new JmapError("the session names an address without TLS");
   }
   const primary = isRecord(body.primaryAccounts) ? body.primaryAccounts[MAIL] : undefined;
   if (typeof primary !== "string") throw new JmapError("the session names no mail account");
@@ -205,7 +217,7 @@ export async function openTransport(
 
   const session = await exchange(account.sessionUrl, { headers: headers() }, async (response) => {
     if (!response.ok) throw new JmapError(`the session request answered ${response.status}`);
-    return parseSession(await response.json());
+    return parseSession(await response.json(), account.sessionUrl);
   });
 
   const using = [CORE, MAIL, ...capabilities];
