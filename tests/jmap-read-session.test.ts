@@ -1,17 +1,18 @@
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import {
   findJmapReadOnlyViolation,
   type JmapAccount,
   jmapCallSink,
   openJmapReadOnly,
 } from "../src/jmap/index.ts";
-import { recordCall } from "../src/jmap/transport.ts";
+import { openTransport, recordCall } from "../src/jmap/transport.ts";
 import { type FakeServer, invented, startFakeJmap, TOKEN } from "./jmap/server.ts";
 
 let server: FakeServer | undefined;
 afterEach(async () => {
   await server?.close();
   server = undefined;
+  vi.unstubAllGlobals();
 });
 
 function account(sessionUrl: string): JmapAccount {
@@ -233,4 +234,131 @@ test("the call record keeps ids and patch keys but no content", () => {
   });
   expect(JSON.stringify(call)).not.toContain("Invented private subject");
   expect(JSON.stringify(call)).not.toContain("x@example.test");
+});
+
+const TLS_SESSION = {
+  accounts: { a1: { accountCapabilities: { "urn:ietf:params:jmap:mail": {} } } },
+  apiUrl: "https://jmap.example.test/api",
+  capabilities: { "urn:ietf:params:jmap:core": {}, "urn:ietf:params:jmap:mail": {} },
+  downloadUrl: "https://jmap.example.test/d/{accountId}/{blobId}/{name}?type={type}",
+  eventSourceUrl: "HTTPS://jmap.example.test/events?types={types}",
+  primaryAccounts: { "urn:ietf:params:jmap:mail": "a1" },
+  uploadUrl: "https://jmap.example.test/u/{accountId}",
+};
+
+interface Asked {
+  readonly token: boolean;
+  readonly url: string;
+}
+
+/**
+ * Answers the session above, changed, and any other address with an empty
+ * body, after the redirects given; records where each request went.
+ */
+function stubServer(
+  changes: Readonly<Record<string, string>>,
+  redirects: Readonly<Record<string, string>> = {},
+): Asked[] {
+  const asked: Asked[] = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    asked.push({ token: new Headers(init.headers).has("authorization"), url });
+    const location = Object.hasOwn(redirects, url) ? redirects[url] : undefined;
+    if (location !== undefined) {
+      if (init.redirect === "error") throw new TypeError("fetch failed");
+      return new Response(null, { headers: { location }, status: 302 });
+    }
+    return url.includes("/session")
+      ? Response.json({ ...TLS_SESSION, ...changes })
+      : new Response("the message");
+  });
+  return asked;
+}
+
+const TLS_URL = "https://jmap.example.test/session";
+const opening = (url = TLS_URL) => openJmapReadOnly(account(url), { sink: () => {} });
+
+test("opens a session over TLS whose addresses all use TLS", async () => {
+  stubServer({});
+  const session = await opening();
+  expect(session.accountId).toBe("a1");
+  await session.close();
+});
+
+test("opens a session whose server spells no push and no uploads as empty text", async () => {
+  stubServer({ eventSourceUrl: "", uploadUrl: "" });
+  await (await opening()).close();
+});
+
+test.each(["apiUrl", "downloadUrl", "eventSourceUrl", "uploadUrl"])(
+  "refuses a session over TLS whose %s goes without it",
+  async (name) => {
+    const asked = stubServer({ [name]: "http://jmap.example.test/plain" });
+    await expect(opening()).rejects.toThrow("the session names an address without TLS");
+    expect(asked.map(({ url }) => url)).toEqual([TLS_URL]);
+  },
+);
+
+test.each([` ${TLS_URL}`, "https:jmap.example.test/session", "HTTPS://jmap.example.test/session"])(
+  "knows a session address is TLS however it is spelled: %j",
+  async (url) => {
+    stubServer({ apiUrl: "http://jmap.example.test/plain" });
+    await expect(opening(url)).rejects.toThrow("the session names an address without TLS");
+  },
+);
+
+test("a redirect keeps the token with its own origin", async () => {
+  const asked = stubServer(
+    {},
+    { [TLS_URL]: "/v2/session", "https://jmap.example.test/v2/session": "https://b.test/session" },
+  );
+  await (await opening()).close();
+  expect(asked).toEqual([
+    { token: true, url: TLS_URL },
+    { token: true, url: "https://jmap.example.test/v2/session" },
+    { token: false, url: "https://b.test/session" },
+  ]);
+});
+
+test("the token does not come back when a redirect returns to its origin", async () => {
+  const asked = stubServer(
+    {},
+    { [TLS_URL]: "https://b.test/x", "https://b.test/x": "https://jmap.example.test/session2" },
+  );
+  await (await opening()).close();
+  expect(asked.map(({ token }) => token)).toEqual([true, false, false]);
+});
+
+test("a request over TLS is not redirected to an address without it", async () => {
+  const plain = "http://jmap.example.test/session";
+  const asked = stubServer({}, { [TLS_URL]: plain });
+  await expect(opening()).rejects.toThrow("redirected to an address without TLS");
+  expect(asked.map(({ url }) => url)).toEqual([TLS_URL]);
+
+  const download = "https://jmap.example.test/d/a1/G1/message?type=message%2Frfc822";
+  const later = stubServer({}, { [download]: "http://jmap.example.test/plain" });
+  const transport = await openTransport(account(TLS_URL), () => {}, 1000);
+  await expect(transport.download("G1", "message/rfc822")).rejects.toThrow("without TLS");
+  expect(later.map(({ url }) => url)).toEqual([TLS_URL, download]);
+  transport.close();
+});
+
+test("neither an API call nor an upload follows a redirect", async () => {
+  const api = "https://jmap.example.test/api";
+  const upload = "https://jmap.example.test/u/a1";
+  const elsewhere = "https://jmap.example.test/elsewhere";
+  const asked = stubServer({}, { [api]: elsewhere, [upload]: elsewhere });
+  const transport = await openTransport(account(TLS_URL), () => {}, 1000);
+  const refused = "fetch failed";
+  await expect(transport.call([["Mailbox/get", { accountId: "a1" }, "m"]])).rejects.toThrow(
+    refused,
+  );
+  await expect(transport.upload(new Uint8Array([1]), "text/plain", 1000)).rejects.toThrow(refused);
+  expect(asked.map(({ url }) => url)).toEqual([TLS_URL, api, upload]);
+  transport.close();
+});
+
+test("a session that keeps redirecting is given up", async () => {
+  const asked = stubServer({}, { [TLS_URL]: TLS_URL });
+  await expect(opening()).rejects.toThrow("redirected too often");
+  expect(asked).toHaveLength(6);
 });
