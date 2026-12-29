@@ -111,6 +111,28 @@ test("follows changes from a state, and asks for a full re-list when the state i
   expect(findJmapReadOnlyViolation(calls)).toBeNull();
 });
 
+test("asks for no more messages at once than the server allows", async () => {
+  const mail = ["m1", "m2", "m3", "m4", "m5"].map((id) => invented(id));
+  server = await startFakeJmap({ emails: mail, maxObjectsInGet: 2 });
+  const session = await openJmapReadOnly(account(server.sessionUrl), { sink: () => {} });
+  const views = await session.views(mail.map(({ id }) => id));
+  expect(views.map(({ id }) => id)).toEqual(["m1", "m2", "m3", "m4", "m5"]);
+  await session.close();
+});
+
+test("changes that never end are given up, not followed for good", async () => {
+  server = await startFakeJmap({ endlessChanges: "stuck" });
+  let session = await openJmapReadOnly(account(server.sessionUrl), { sink: () => {} });
+  await expect(session.emailChanges("1")).rejects.toThrow("does not move on");
+  await session.close();
+  await server.close();
+
+  server = await startFakeJmap({ endlessChanges: "moving" });
+  session = await openJmapReadOnly(account(server.sessionUrl), { sink: () => {} });
+  expect(await session.emailChanges("1")).toMatchObject({ kind: "reset" });
+  await session.close();
+});
+
 test("a push wakes a waiting session, and the wait ends at its deadline otherwise", async () => {
   server = await startFakeJmap({ emails: [] });
   const session = await openJmapReadOnly(account(server.sessionUrl), { sink: () => {} });
@@ -200,12 +222,14 @@ test("the call record keeps ids and patch keys but no content", () => {
     args: ["accountId", "create", "update"],
     ids: ["m1", "draft"],
     kind: "method",
+    made: [["draft", ["subject", "to"]]],
     name: "Email/set",
     patch: [
       ["m1", "keywords/$seen", true],
       ["m1", "mailboxIds/inbox", null],
       ["m1", "subject", "other"],
     ],
+    request: 1,
   });
   expect(JSON.stringify(call)).not.toContain("Invented private subject");
   expect(JSON.stringify(call)).not.toContain("x@example.test");
