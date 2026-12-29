@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.0](https://github.com/dungle-scrubs/email-kit/compare/email-v0.12.0...email-v0.13.0) (2026-12-29)
+
+
+### Features
+
+* **jmap:** send one message over the API, under its own law ([#15](https://github.com/dungle-scrubs/email-kit/issues/15)) ([3944db8](https://github.com/dungle-scrubs/email-kit/commit/3944db82dd54377df4c33dd803d70f1f881c17f4))
+
 ## [0.12.0](https://github.com/dungle-scrubs/email-kit/compare/email-v0.11.0...email-v0.12.0) (2026-12-26)
 
 
