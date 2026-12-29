@@ -1,8 +1,9 @@
 /**
  * The one way a JMAP session talks to the server. Every request goes
- * through `call`, `download` or `events`, and each tells the session's
- * sink what it sends before sending it, so a job check reads the whole
- * record. The token is revealed only into the Authorization header.
+ * through `call`, `submit`, `upload`, `download` or `events`, and each
+ * tells the session's sink what it sends before sending it, so a job check
+ * reads the whole record; the request for the session itself is not told.
+ * The token is revealed only into the Authorization header.
  */
 
 import type { JmapAccount, JmapCall, JmapCallSink } from "./account.ts";
@@ -119,20 +120,61 @@ function fill(template: string, values: Readonly<Record<string, string>>): strin
   );
 }
 
+/** Whether a request to this address uses TLS, read as `fetch` reads it. */
 function isTls(address: string): boolean {
-  return /^https:\/\//i.test(address);
+  return URL.canParse(address) && new URL(address).protocol === "https:";
 }
 
-/** Reads the session. One that came over TLS may name only addresses that use TLS too. */
+/** An address a server may leave out; one spelled as empty text is left out too. */
+function optionalUrl(value: unknown): string | null {
+  return typeof value === "string" && value !== "" ? value : null;
+}
+
+/** The most redirects one request follows. */
+const MAX_REDIRECTS = 5;
+
+/**
+ * A GET that follows redirects itself, as `fetch` does, but never from TLS
+ * to an address without it. The token stays with the origin it was sent to.
+ */
+async function get(
+  url: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<Response> {
+  let from = new URL(url);
+  let sent = headers;
+  for (let followed = 0; ; followed += 1) {
+    const response = await fetch(from.href, {
+      headers: sent,
+      redirect: "manual",
+      signal,
+    });
+    const location = response.headers.get("location");
+    if (![301, 302, 303, 307, 308].includes(response.status) || location === null) return response;
+    await response.body?.cancel();
+    if (followed === MAX_REDIRECTS) throw new JmapError("a request was redirected too often");
+    const to = new URL(location, from);
+    if (from.protocol === "https:" && to.protocol !== "https:") {
+      throw new JmapError("a request was redirected to an address without TLS");
+    }
+    if (to.origin !== from.origin) {
+      const { authorization: _, ...rest } = sent;
+      sent = rest;
+    }
+    from = to;
+  }
+}
+
+/** Reads the session. When it was asked for over TLS, every address it names must use TLS. */
 function parseSession(body: unknown, sessionUrl: string): SessionResource {
   if (!isRecord(body) || typeof body.apiUrl !== "string" || typeof body.downloadUrl !== "string") {
     throw new JmapError("the session resource has no apiUrl or downloadUrl");
   }
-  const addresses = [body.apiUrl, body.downloadUrl, body.eventSourceUrl, body.uploadUrl];
-  if (
-    isTls(sessionUrl) &&
-    addresses.some((address) => typeof address === "string" && !isTls(address))
-  ) {
+  const eventSourceUrl = optionalUrl(body.eventSourceUrl);
+  const uploadUrl = optionalUrl(body.uploadUrl);
+  const addresses = [body.apiUrl, body.downloadUrl, eventSourceUrl, uploadUrl];
+  if (isTls(sessionUrl) && addresses.some((address) => address !== null && !isTls(address))) {
     throw new JmapError("the session names an address without TLS");
   }
   const primary = isRecord(body.primaryAccounts) ? body.primaryAccounts[MAIL] : undefined;
@@ -150,7 +192,7 @@ function parseSession(body: unknown, sessionUrl: string): SessionResource {
     accountId: primary,
     apiUrl: body.apiUrl,
     downloadUrl: body.downloadUrl,
-    eventSourceUrl: typeof body.eventSourceUrl === "string" ? body.eventSourceUrl : null,
+    eventSourceUrl,
     maxObjectsInGet:
       typeof maxObjectsInGet === "number" &&
       Number.isSafeInteger(maxObjectsInGet) &&
@@ -158,7 +200,7 @@ function parseSession(body: unknown, sessionUrl: string): SessionResource {
         ? maxObjectsInGet
         : null,
     maySubmit: SUBMISSION in body.capabilities && isRecord(able) && SUBMISSION in able,
-    uploadUrl: typeof body.uploadUrl === "string" ? body.uploadUrl : null,
+    uploadUrl,
   };
 }
 
@@ -200,7 +242,10 @@ export async function openTransport(
   // before the timer is cleared, and the abort also stops a body read.
   const exchange = async <T>(
     url: string,
-    init: RequestInit,
+    init: {
+      readonly headers: Record<string, string>;
+      readonly post?: string | Uint8Array<ArrayBuffer>;
+    },
     read: (response: Response) => Promise<T>,
     deadlineMs = timeoutMs,
   ): Promise<T> => {
@@ -208,7 +253,20 @@ export async function openTransport(
     open.add(controller);
     const timer = setTimeout(() => controller.abort(), deadlineMs);
     try {
-      return await read(await fetch(url, { ...init, signal: controller.signal }));
+      const { signal } = controller;
+      // Only a GET follows a redirect: a second POST could repeat the calls or
+      // carry a message to an address without TLS.
+      const response =
+        init.post === undefined
+          ? await get(url, init.headers, signal)
+          : await fetch(url, {
+              body: init.post,
+              headers: init.headers,
+              method: "POST",
+              redirect: "error",
+              signal,
+            });
+      return await read(response);
     } finally {
       clearTimeout(timer);
       open.delete(controller);
@@ -224,7 +282,6 @@ export async function openTransport(
   let requests = 0;
   const post = <T>(
     calls: readonly MethodCall[],
-    init: RequestInit,
     read: (response: Response) => Promise<T>,
   ): Promise<T> => {
     requests += 1;
@@ -232,10 +289,8 @@ export async function openTransport(
     return exchange(
       session.apiUrl,
       {
-        ...init,
-        body: JSON.stringify({ methodCalls: calls, using }),
         headers: { ...headers(), "content-type": "application/json" },
-        method: "POST",
+        post: JSON.stringify({ methodCalls: calls, using }),
       },
       read,
     );
@@ -246,7 +301,7 @@ export async function openTransport(
     maxObjectsInGet: session.maxObjectsInGet,
     maySubmit: session.maySubmit,
     async call(calls) {
-      const body = await post(calls, {}, async (response): Promise<unknown> => {
+      const body = await post(calls, async (response): Promise<unknown> => {
         if (!response.ok) throw new JmapError(`the API answered ${response.status}`);
         return response.json();
       });
@@ -260,8 +315,7 @@ export async function openTransport(
     },
     async submit(calls) {
       try {
-        // A redirect could post the calls a second time, so none is followed.
-        return await post(calls, { redirect: "error" }, async (response): Promise<SubmitAnswer> => {
+        return await post(calls, async (response): Promise<SubmitAnswer> => {
           const body: unknown = await response.json();
           if (response.ok) {
             return { kind: "answered", responses: responsesOf(body).map(parseMatched) };
@@ -283,9 +337,8 @@ export async function openTransport(
       return exchange(
         fill(session.uploadUrl, { accountId: session.accountId }),
         {
-          body: new Uint8Array(bytes),
           headers: { ...headers(), "content-type": type },
-          method: "POST",
+          post: new Uint8Array(bytes),
         },
         async (response) => {
           if (!response.ok) throw new JmapError(`an upload answered ${response.status}`);
