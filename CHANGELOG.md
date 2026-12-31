@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.2](https://github.com/dungle-scrubs/email-kit/compare/email-v0.13.1...email-v0.13.2) (2026-12-31)
+
+
+### Bug Fixes
+
+* **jmap:** do not take a push stream's greeting for a change ([#19](https://github.com/dungle-scrubs/email-kit/issues/19)) ([1416405](https://github.com/dungle-scrubs/email-kit/commit/14164059de99fe90f5ff7b33d9b89c3b9dd810dd))
+
 ## [0.13.1](https://github.com/dungle-scrubs/email-kit/compare/email-v0.13.0...email-v0.13.1) (2026-12-29)
 
 
