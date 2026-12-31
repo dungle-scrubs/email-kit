@@ -55,7 +55,13 @@ export interface Transport {
   readonly maySubmit: boolean;
   call(calls: readonly MethodCall[]): Promise<readonly MethodResponse[]>;
   download(blobId: string, type: string): Promise<Buffer | null>;
-  /** Resolves true on the first state event, false at the deadline. */
+  /**
+   * Resolves true on the first state event, false at the deadline or when the
+   * server ends the stream before one. A server may greet each stream with the
+   * state it is in: that counts when it differs from the last state this
+   * transport heard, so the first greeting always does. One wait at a time:
+   * a second one is refused, since two could not tell whose state came last.
+   */
   events(types: readonly string[], deadlineMs: number): Promise<boolean>;
   /** Sends the calls once and never rejects: what is not known is said. */
   submit(calls: readonly MethodCall[]): Promise<SubmitAnswer>;
@@ -66,6 +72,36 @@ export interface Transport {
 
 /** The problem types that say a request was turned down before it ran (RFC 8620 section 3.6.1). */
 const NOT_RUN = /^urn:ietf:params:jmap:error:(limit|notJSON|notRequest|unknownCapability)$/;
+
+/** The blank line that ends a server-sent event; a line ends with CRLF, LF or CR alone. */
+const EVENT_END = /(?:\r\n|\n|\r(?!\n)){2}/;
+
+/** What a server-sent event's lines give one field. */
+function fieldOf(block: string, name: "data" | "event"): string[] {
+  return block
+    .split(/\r\n|\n|\r/)
+    .filter((line) => line === name || line.startsWith(`${name}:`))
+    .map((line) => line.slice(name.length + 1).replace(/^ /, ""));
+}
+
+/**
+ * The account's states in a push event by type, or null when it cannot be read.
+ * Fastmail marks the event it greets a new stream with as `connect`.
+ */
+function pushedStates(
+  data: string,
+  accountId: string,
+): { readonly greeting: boolean; readonly states: Readonly<Record<string, unknown>> } | null {
+  let event: unknown;
+  try {
+    event = JSON.parse(data);
+  } catch {
+    return null;
+  }
+  if (!isRecord(event) || !isRecord(event.changed)) return null;
+  const states = event.changed[accountId];
+  return { greeting: event.type === "connect", states: isRecord(states) ? states : {} };
+}
 
 /** An error type as RFC 8620 spells one; any other text could quote mail, so it is not repeated. */
 function errorType(type: unknown): string {
@@ -235,6 +271,9 @@ export async function openTransport(
   capabilities: readonly string[] = [],
 ): Promise<Transport> {
   const open = new Set<AbortController>();
+  /** The last state heard over push, by type; empty before the first. */
+  const heard = new Map<string, unknown>();
+  let listening = false;
   const headers = (): Record<string, string> => ({
     authorization: `Bearer ${account.token.reveal()}`,
   });
@@ -371,16 +410,30 @@ export async function openTransport(
     },
     async events(types, deadlineMs) {
       if (session.eventSourceUrl === null) throw new JmapError("the server offers no push");
-      sink({ kind: "eventsource" });
+      if (listening) throw new JmapError("a wait for changes is already open");
       const url = fill(session.eventSourceUrl, {
         closeafter: "state",
         ping: "0",
         types: types.join(","),
       });
-      // closeafter=state: the server ends the response after one state
-      // event. One clock covers the handshake and the stream; when it runs
-      // out the abort rejects the pending read.
+      const isChange = (block: string): boolean => {
+        const data = fieldOf(block, "data").join("\n");
+        // An event without data is none: a client does not act on it.
+        if (data === "" || fieldOf(block, "event").at(-1) !== "state") return false;
+        const pushed = pushedStates(data, session.accountId);
+        if (pushed === null) return true;
+        const named = types.filter((type) => Object.hasOwn(pushed.states, type));
+        const news = named.some((type) => heard.get(type) !== pushed.states[type]);
+        for (const type of named) heard.set(type, pushed.states[type]);
+        return !pushed.greeting || news;
+      };
+      // closeafter=state: the server ends the response after one change, which
+      // brings it through a proxy that holds a response back until its end.
+      // One clock covers the handshake and the stream; when it runs out the
+      // abort rejects the pending read.
+      listening = true;
       try {
+        sink({ kind: "eventsource" });
         return await exchange(
           url,
           { headers: { ...headers(), accept: "text/event-stream" } },
@@ -394,12 +447,14 @@ export async function openTransport(
             try {
               for (;;) {
                 const next = await reader.read();
-                if (!next.done) text += decoder.decode(next.value, { stream: true });
-                // Server-sent events end a line with CRLF, LF or CR alone.
-                const lines = text.replace(/\r\n?/g, "\n");
-                const sawState = /^event: ?state$/m.test(lines);
-                if (next.done) return sawState;
-                if (sawState && /\n\n/.test(lines)) return true;
+                // An event the stream ends in the middle of does not count.
+                if (next.done) return false;
+                text += decoder.decode(next.value, { stream: true });
+                for (let end = EVENT_END.exec(text); end !== null; end = EVENT_END.exec(text)) {
+                  const block = text.slice(0, end.index);
+                  text = text.slice(end.index + end[0].length);
+                  if (isChange(block)) return true;
+                }
               }
             } finally {
               await reader.cancel().catch(() => {});
@@ -410,6 +465,8 @@ export async function openTransport(
       } catch (error) {
         if (error instanceof Error && error.name === "AbortError") return false;
         throw error;
+      } finally {
+        listening = false;
       }
     },
     close() {

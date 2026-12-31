@@ -86,7 +86,12 @@ export interface JmapReadOnlySession {
   calendarText(id: string): Promise<string | null>;
   /** What changed since `sinceState`, following every page; so many pages that listing again costs less is a reset. */
   emailChanges(sinceState: string): Promise<JmapChanges>;
-  /** Waits for the server to push a change, at most `deadlineMs`. */
+  /**
+   * Waits for the server to push a change, at most `deadlineMs`. A server that
+   * says where things stand as the wait starts ends it as "changed" when that
+   * differs from what this session last heard, so its first wait can end at once.
+   * One wait at a time: a second one rejects.
+   */
   waitForChange(bounds: { readonly deadlineMs: number }): Promise<"changed" | "deadline">;
   close(): Promise<void>;
 }

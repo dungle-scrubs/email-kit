@@ -50,6 +50,8 @@ export interface FakeServer {
   readonly blobs: Map<string, { readonly bytes: Buffer; readonly type: string }>;
   /** Adds a message and pushes a state change to waiting clients. */
   deliver(email: FakeEmail): void;
+  /** Adds a message while no client hears of it. */
+  deliverUnheard(email: FakeEmail): void;
   /** Forget the change history, so any older state cannot be calculated. */
   forgetHistory(): void;
   snapshot(): string;
@@ -114,6 +116,8 @@ export async function startFakeJmap(options: {
   readonly lineEnding?: "\n" | "\r\n" | "\r";
   /** Keep the push stream open after a state event instead of ending it. */
   readonly pushKeepsOpen?: boolean;
+  /** Send the current state as each push stream opens and leave it open, as Fastmail does. */
+  readonly pushGreets?: boolean;
   /** Hold the push stream's headers this long before sending them. */
   readonly pushHeadersDelayMs?: number;
   /** Send the API's headers and part of its body, then never finish. */
@@ -173,9 +177,21 @@ export async function startFakeJmap(options: {
   const waiting = new Set<ServerResponse>();
   let base = "";
 
+  // Fastmail names the types in no fixed order.
+  let greetings = 0;
+  const stateEvent = (type: "change" | "connect") => {
+    const states = [
+      ["Email", String(state)],
+      ["Mailbox", "7"],
+    ];
+    if (type === "connect" && ++greetings % 2 === 0) states.reverse();
+    const changed = { acc: Object.fromEntries(states) };
+    const data = JSON.stringify({ "@type": "StateChange", changed, type });
+    return `event: state${eol}data: ${data}${eol}${eol}`;
+  };
   const push = () => {
     for (const res of waiting) {
-      const event = `event: state${eol}data: {"@type":"StateChange","changed":{}}${eol}${eol}`;
+      const event = stateEvent("change");
       if (options.pushKeepsOpen === true) res.write(event);
       else res.end(event);
     }
@@ -540,6 +556,7 @@ export async function startFakeJmap(options: {
         if (res.destroyed) return;
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.flushHeaders();
+        if (options.pushGreets === true) res.write(`: hello${eol}${eol}${stateEvent("connect")}`);
         waiting.add(res);
       };
       req.on("close", () => waiting.delete(res));
@@ -563,6 +580,10 @@ export async function startFakeJmap(options: {
       emails.set(email.id, email);
       change(email.id, "created");
       push();
+    },
+    deliverUnheard(email) {
+      emails.set(email.id, email);
+      change(email.id, "created");
     },
     emails,
     forgetHistory() {
