@@ -126,6 +126,13 @@ export async function startFakeJmap(options: {
   readonly stallSendAnswer?: boolean;
   /** The most ids one Email/get may ask for, told in the session and held to. */
   readonly maxObjectsInGet?: number;
+  readonly httpFailure?: {
+    readonly path: "/session" | "/api" | "/upload/acc/";
+    readonly status: number;
+    readonly type: string;
+  };
+  readonly malformedAccountCapability?: "mail" | "submission";
+  readonly identityError?: string;
   readonly maxSizeRequest?: number;
   readonly maxSizeUpload?: number;
   readonly maxSizeAttachmentsPerEmail?: number;
@@ -403,7 +410,10 @@ export async function startFakeJmap(options: {
         { accountId: "acc", created: { [key]: { id: `sub-${submissions.length}` } } },
       ];
     },
-    "Identity/get": () => ["Identity/get", { list: identities }],
+    "Identity/get": () =>
+      options.identityError
+        ? ["error", { type: options.identityError }]
+        : ["Identity/get", { list: identities }],
     "Mailbox/get": () => [
       "Mailbox/get",
       {
@@ -446,6 +456,12 @@ export async function startFakeJmap(options: {
       return;
     }
     const url = new URL(req.url ?? "/", base);
+    const failure = options.httpFailure;
+    if (failure?.path === url.pathname) {
+      res.writeHead(failure.status, { "content-type": "application/problem+json" });
+      res.end(JSON.stringify({ type: failure.type, detail: "sender@example.test" }));
+      return;
+    }
     if (url.pathname === "/session") {
       res.setHeader("content-type", "application/json");
       res.end(
@@ -453,10 +469,18 @@ export async function startFakeJmap(options: {
           accounts: {
             acc: {
               accountCapabilities: {
-                "urn:ietf:params:jmap:mail": {
-                  maxSizeAttachmentsPerEmail: options.maxSizeAttachmentsPerEmail,
-                },
-                ...(maySend(req) ? { "urn:ietf:params:jmap:submission": {} } : {}),
+                "urn:ietf:params:jmap:mail":
+                  options.malformedAccountCapability === "mail"
+                    ? []
+                    : {
+                        maxSizeAttachmentsPerEmail: options.maxSizeAttachmentsPerEmail,
+                      },
+                ...(maySend(req)
+                  ? {
+                      "urn:ietf:params:jmap:submission":
+                        options.malformedAccountCapability === "submission" ? "bad" : {},
+                    }
+                  : {}),
               },
             },
           },

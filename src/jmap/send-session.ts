@@ -76,13 +76,13 @@ export type JmapSendOutcome =
   | { readonly kind: "rejected"; readonly reason: string }
   | { readonly kind: "uncertain" };
 
-interface Identity extends JmapSendAddress {
+export interface JmapSendIdentity extends JmapSendAddress {
   readonly id: string;
 }
 
 export interface JmapSendSession {
   readonly accountId: string;
-  listIdentities(): Promise<readonly Identity[]>;
+  listIdentities(): Promise<readonly JmapSendIdentity[]>;
   /** Submits one message; a session sends once. */
   send(
     message: JmapSendMessage,
@@ -196,7 +196,7 @@ function listOf(responses: readonly MethodResponse[], name: string): Record<stri
   return found.filter(isRecord);
 }
 
-function identitiesOf(responses: readonly MethodResponse[]): Identity[] {
+function identitiesOf(responses: readonly MethodResponse[]): JmapSendIdentity[] {
   return listOf(responses, "Identity/get").flatMap(({ email, id, name }) =>
     typeof email === "string" && typeof id === "string"
       ? [{ email, id, name: typeof name === "string" ? name : null }]
@@ -390,62 +390,63 @@ export const openJmapSend: JmapSendSessionFactory = async (account, options) => 
           throw error;
         }
       }
-      const refused = beforeSubmit === undefined ? null : await beforeSubmit();
-      if (refused !== null) return { kind: "rejected", reason: refused };
 
       const inReplyTo = bareIds(message.inReplyTo);
       const references = bareIds(message.references);
-      const answer = await transport.submit([
+      const answer = await transport.submit(
         [
-          "Email/set",
-          {
-            accountId,
-            create: {
-              [DRAFT]: {
-                bodyValues: {
-                  html: { value: lines(message.html) },
-                  text: { value: lines(message.text) },
+          [
+            "Email/set",
+            {
+              accountId,
+              create: {
+                [DRAFT]: {
+                  bodyValues: {
+                    html: { value: lines(message.html) },
+                    text: { value: lines(message.text) },
+                  },
+                  from: addresses([message.from]),
+                  htmlBody: [{ partId: "html", type: "text/html" }],
+                  keywords: { $draft: true, $seen: true },
+                  mailboxIds: { [drafts]: true },
+                  messageId: [messageId],
+                  // Whole seconds, so with no fraction (RFC 8620 section 1.4).
+                  sentAt: message.sentAt.toISOString().replace(/\.\d+Z$/, "Z"),
+                  subject: message.subject,
+                  textBody: [{ partId: "text", type: "text/plain" }],
+                  ...(attachments.length === 0 ? {} : { attachments }),
+                  ...(message.bcc.length === 0 ? {} : { bcc: addresses(message.bcc) }),
+                  ...(message.cc.length === 0 ? {} : { cc: addresses(message.cc) }),
+                  ...(inReplyTo.length === 0 ? {} : { inReplyTo }),
+                  ...(references.length === 0 ? {} : { references }),
+                  ...(message.to.length === 0 ? {} : { to: addresses(message.to) }),
                 },
-                from: addresses([message.from]),
-                htmlBody: [{ partId: "html", type: "text/html" }],
-                keywords: { $draft: true, $seen: true },
-                mailboxIds: { [drafts]: true },
-                messageId: [messageId],
-                // Whole seconds, so with no fraction (RFC 8620 section 1.4).
-                sentAt: message.sentAt.toISOString().replace(/\.\d+Z$/, "Z"),
-                subject: message.subject,
-                textBody: [{ partId: "text", type: "text/plain" }],
-                ...(attachments.length === 0 ? {} : { attachments }),
-                ...(message.bcc.length === 0 ? {} : { bcc: addresses(message.bcc) }),
-                ...(message.cc.length === 0 ? {} : { cc: addresses(message.cc) }),
-                ...(inReplyTo.length === 0 ? {} : { inReplyTo }),
-                ...(references.length === 0 ? {} : { references }),
-                ...(message.to.length === 0 ? {} : { to: addresses(message.to) }),
               },
             },
-          },
-          "e",
-        ],
-        [
-          "EmailSubmission/set",
-          {
-            accountId,
-            create: { [SEND]: { emailId: `#${DRAFT}`, identityId: identity.id } },
-            ...(saveSent
-              ? {
-                  onSuccessUpdateEmail: {
-                    [`#${SEND}`]: {
-                      "keywords/$draft": null,
-                      [`mailboxIds/${drafts}`]: null,
-                      [`mailboxIds/${sent}`]: true,
+            "e",
+          ],
+          [
+            "EmailSubmission/set",
+            {
+              accountId,
+              create: { [SEND]: { emailId: `#${DRAFT}`, identityId: identity.id } },
+              ...(saveSent
+                ? {
+                    onSuccessUpdateEmail: {
+                      [`#${SEND}`]: {
+                        "keywords/$draft": null,
+                        [`mailboxIds/${drafts}`]: null,
+                        [`mailboxIds/${sent}`]: true,
+                      },
                     },
-                  },
-                }
-              : { onSuccessDestroyEmail: [`#${SEND}`] }),
-          },
-          "s",
+                  }
+                : { onSuccessDestroyEmail: [`#${SEND}`] }),
+            },
+            "s",
+          ],
         ],
-      ]);
+        beforeSubmit,
+      );
       if (answer.kind === "refused") return { kind: "rejected", reason: answer.reason };
       if (answer.kind === "unknown") return { kind: "uncertain" };
       const { leftover, outcome } = read(answer.responses, accountId, saveSent);

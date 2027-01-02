@@ -18,7 +18,6 @@ import { type FakeServer, invented, SEND_TOKEN, startFakeJmap, TOKEN } from "./j
 
 const servers: FakeServer[] = [];
 afterEach(async () => {
-  vi.restoreAllMocks();
   await Promise.all(servers.splice(0).map((server) => server.close()));
 });
 
@@ -182,7 +181,9 @@ it("checks the exact UTF-8 request size before recording or submitting it", asyn
     "accepted",
   );
   const server = await start({ maxSizeRequest: size - 1 });
-  const { calls, outcome } = await send(server, options);
+  const beforeSubmit = vi.fn(async () => null);
+  const { calls, outcome } = await send(server, { ...options, beforeSubmit });
+  expect(beforeSubmit).not.toHaveBeenCalled();
   expect(outcome).toEqual({ kind: "rejected", reason: "request-limit" });
   expect(calls).toHaveLength(2);
   expect(server.submissions).toEqual([]);
@@ -222,27 +223,46 @@ it("lists sender identities without consuming the send", async () => {
   }
 });
 
-it.each([
-  [401, "private", undefined],
-  [500, "serverFail", "serverFail"],
-  [400, "urn:ietf:params:jmap:error:limit", "request-limit"],
-] as const)("returns status %i and only known error types", async (status, type, expected) => {
-  const server = await start();
-  vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ type }, { status }));
-  await expect(send(server)).rejects.toMatchObject({ status, type: expected });
+it.each(["/session", "/api", "/upload/acc/"] as const)(
+  "exposes only known HTTP error types at %s",
+  async (path) => {
+    for (const [status, type, expected] of [
+      [401, "Sensitive", undefined],
+      [500, "serverFail", "serverFail"],
+      [400, "urn:ietf:params:jmap:error:limit", "request-limit"],
+    ] as const) {
+      const server = await start({ httpFailure: { path, status, type } });
+      const sending = send(server, { message: { attachments: [pdf] } });
+      await expect(sending).rejects.toMatchObject({ status, type: expected });
+      await expect(sending).rejects.not.toThrow(/Sensitive|sender@example/);
+      expect(server.submissions).toEqual([]);
+    }
+  },
+);
+
+it.each(["serverFail", "serverPartialFail"])("reports %s before submission", async (type) => {
+  const server = await start({ identityError: type });
+  await expect(send(server)).rejects.toMatchObject({ type });
 });
 
-it("reports a method failure before submission", async () => {
+it.each(["mail", "submission"] as const)(
+  "refuses malformed %s account capabilities",
+  async (malformedAccountCapability) => {
+    const server = await start({ malformedAccountCapability });
+    await expect(send(server)).rejects.toThrow("may not send");
+    expect(server.log).toEqual([]);
+  },
+);
+
+it("propagates a beforeSubmit error and sends nothing", async () => {
   const server = await start();
-  const session = await fetch(server.sessionUrl, {
-    headers: { authorization: `Bearer ${SEND_TOKEN}` },
+  const error = new Error("cancel");
+  const beforeSubmit = vi.fn(async () => {
+    throw error;
   });
-  vi.spyOn(globalThis, "fetch")
-    .mockResolvedValueOnce(session)
-    .mockResolvedValueOnce(
-      Response.json({ methodResponses: [["error", { type: "serverFail" }, "i"]] }),
-    );
-  await expect(send(server)).rejects.toMatchObject({ type: "serverFail" });
+  await expect(send(server, { beforeSubmit })).rejects.toBe(error);
+  expect(beforeSubmit).toHaveBeenCalledTimes(1);
+  expect(server.submissions).toEqual([]);
 });
 
 it("keeps no copy when none is wanted", async () => {
@@ -336,7 +356,7 @@ it.each([
   [{ at: "submission", type: "tooManyRecipients" }, "tooManyRecipients"],
   [{ at: "message", type: "550 for sarah@example.test" }, "unknown"],
   [{ at: "method", type: "accountReadOnly" }, "accountReadOnly"],
-  [{ at: "http", problem: "urn:ietf:params:jmap:error:limit", status: 400 }, "request-limit"],
+  [{ at: "http", problem: "urn:ietf:params:jmap:error:limit", status: 400 }, "limit"],
 ] as const)("says why a send was refused, and leaves no draft: %o", async (sendFault, reason) => {
   const server = await start({ emails: [invented("other")], sendFault });
   const { outcome } = await send(server);

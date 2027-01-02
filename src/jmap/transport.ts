@@ -72,8 +72,11 @@ export interface Transport {
    * a second one is refused, since two could not tell whose state came last.
    */
   events(types: readonly string[], deadlineMs: number): Promise<boolean>;
-  /** Sends the calls once and never rejects: what is not known is said. */
-  submit(calls: readonly MethodCall[]): Promise<SubmitAnswer>;
+  /** Only preparation can throw. Once sent, a lost answer is unknown. */
+  submit(
+    calls: readonly MethodCall[],
+    beforeSubmit?: () => Promise<string | null>,
+  ): Promise<SubmitAnswer>;
   /** Stores bytes at the server and resolves with their blob id. */
   upload(bytes: Uint8Array, type: string, deadlineMs: number): Promise<string>;
   close(): void;
@@ -121,6 +124,7 @@ const ERROR_TYPES = new Set([
   "invalidResultReference",
   "requestTooLarge",
   "serverFail",
+  "serverPartialFail",
   "serverUnavailable",
   "stateMismatch",
   "unknownMethod",
@@ -407,15 +411,16 @@ export async function openTransport(
         return response;
       });
     },
-    async submit(calls) {
+    async submit(calls, beforeSubmit) {
+      const payload = serialize(calls);
+      if (session.maxSizeRequest !== null && Buffer.byteLength(payload) > session.maxSizeRequest) {
+        return { kind: "refused", reason: "request-limit" };
+      }
+      if (beforeSubmit !== undefined) {
+        const reason = await beforeSubmit();
+        if (reason !== null) return { kind: "refused", reason };
+      }
       try {
-        const payload = serialize(calls);
-        if (
-          session.maxSizeRequest !== null &&
-          Buffer.byteLength(payload) > session.maxSizeRequest
-        ) {
-          return { kind: "refused", reason: "request-limit" };
-        }
         return await post(
           calls,
           async (response): Promise<SubmitAnswer> => {
@@ -430,7 +435,7 @@ export async function openTransport(
                 : undefined;
             return problem === undefined
               ? { kind: "unknown" }
-              : { kind: "refused", reason: problem === "limit" ? "request-limit" : problem };
+              : { kind: "refused", reason: problem };
           },
           payload,
         );

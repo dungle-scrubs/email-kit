@@ -289,7 +289,8 @@ minted purge record id, as the IMAP purge session does.
 `destroy` lists one id.
 
 `openJmapSend` sends one message on a token that may send; it does not open on
-one that may not. `listIdentities()` returns each sender's `id`, `email` and
+one that may not. `listIdentities()` returns a read-only list of
+`JmapSendIdentity` records. Each has an `id`, an `email` and a
 `name` (or null for a missing name). To embed a file in HTML, give the
 attachment a bare `cid` such as `logo@example.test` and use
 `src="cid:logo@example.test"` in the HTML.
@@ -306,13 +307,20 @@ never a second copy. It answers one of these:
   even when the copy stayed in Drafts and `filed` is false.
 - `rejected`: nothing was sent. `reason` is a JMAP error type, `unknown`,
   `no-identity`, `no-drafts-mailbox`, `no-sent-mailbox`, `upload-limit` (one file),
-  `attachment-limit` (all files), `request-limit` (the request), or what
-  `beforeSubmit` answered. The draft a refused submission leaves is removed.
+  `attachment-limit` (all files), `request-limit` (the serialized request exceeds
+  the advertised limit), or what `beforeSubmit` answered. A JMAP limit refusal
+  from the server returns `limit`. The session tries to remove a refused draft
+  only after verifying it created that draft. Cleanup can fail.
 - `uncertain`: the answer was lost, or does not say for certain that nothing
   was sent, as with `serverFail` or a bare HTTP status. The message may be on
   its way. Do not send it again without asking a person.
 
-It rejects when something fails before the send, and nothing was sent then.
+The session checks the serialized request size before calling `beforeSubmit`.
+If the callback throws, the error propagates and nothing is sent. For session,
+API and upload failures before submission, `JmapError.status` gives the HTTP
+error status when available. `JmapError.type` gives a recognized error type
+such as `serverFail` or `request-limit`, or `undefined` for an unknown type.
+
 `findJmapSendViolation` allows the read-only set, `Identity/get`, uploads, one
 message made and submitted in one request, and one message destroyed after
 that. The submission may not name recipients of its own.
