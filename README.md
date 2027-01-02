@@ -289,14 +289,24 @@ minted purge record id, as the IMAP purge session does.
 `destroy` lists one id.
 
 `openJmapSend` sends one message on a token that may send; it does not open on
-one that may not. `send(message, { saveSent, beforeSubmit })` uploads the
-files, then makes the message and submits it in one request. The server moves
+one that may not. `listIdentities()` returns each sender's `id`, `email` and
+`name` (or null for a missing name). To embed a file in HTML, give the
+attachment a bare `cid` such as `logo@example.test` and use
+`src="cid:logo@example.test"` in the HTML.
+
+Set `exactIdentity: true` in the send options to require the sender's address
+to match an identity, ignoring case. Otherwise a domain wildcard can match.
+
+`send(message, { saveSent, beforeSubmit })` uploads the files, then makes
+the message and submits it in one request. The server moves
 that message to Sent, or destroys it when `saveSent` is false, so there is
 never a second copy. It answers one of these:
 
-- `accepted`: the server took it. `filed` is false when its copy stayed in Drafts.
+- `accepted`: the server returned `emailId` and `submissionId`. You get both
+  even when the copy stayed in Drafts and `filed` is false.
 - `rejected`: nothing was sent. `reason` is a JMAP error type, `unknown`,
-  `no-identity`, `no-drafts-mailbox`, `no-sent-mailbox`, or what
+  `no-identity`, `no-drafts-mailbox`, `no-sent-mailbox`, `upload-limit` (one file),
+  `attachment-limit` (all files), `request-limit` (the request), or what
   `beforeSubmit` answered. The draft a refused submission leaves is removed.
 - `uncertain`: the answer was lost, or does not say for certain that nothing
   was sent, as with `serverFail` or a bare HTTP status. The message may be on

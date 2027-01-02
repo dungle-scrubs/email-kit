@@ -44,6 +44,8 @@ export interface JmapSendAddress {
 
 export interface JmapSendAttachment {
   readonly bytes: Uint8Array;
+  /** A bare Content-ID makes the attachment inline. */
+  readonly cid?: string;
   readonly name: string;
   readonly type: string;
 }
@@ -65,12 +67,22 @@ export interface JmapSendMessage {
 }
 
 export type JmapSendOutcome =
-  | { readonly kind: "accepted"; readonly filed: boolean }
+  | {
+      readonly kind: "accepted";
+      readonly filed: boolean;
+      readonly emailId: string;
+      readonly submissionId: string;
+    }
   | { readonly kind: "rejected"; readonly reason: string }
   | { readonly kind: "uncertain" };
 
+interface Identity extends JmapSendAddress {
+  readonly id: string;
+}
+
 export interface JmapSendSession {
   readonly accountId: string;
+  listIdentities(): Promise<readonly Identity[]>;
   /** Submits one message; a session sends once. */
   send(
     message: JmapSendMessage,
@@ -80,6 +92,8 @@ export interface JmapSendSession {
        * server: a reason refuses the send there, null lets it go on.
        */
       readonly beforeSubmit?: (() => Promise<string | null>) | undefined;
+      /** Require a matching address, ignoring case. Excludes domain wildcards. */
+      readonly exactIdentity?: boolean;
       readonly saveSent: boolean;
     },
   ): Promise<JmapSendOutcome>;
@@ -170,16 +184,24 @@ function mediaType(type: string): string {
 }
 
 /** Whether an identity lets the account send as `address`: its own, or any of its domain's. */
-function covers(identity: string, address: string): boolean {
+function covers(identity: string, address: string, exact: boolean): boolean {
   const own = identity.toLowerCase();
   const from = address.toLowerCase();
-  return own.startsWith("*@") ? from.endsWith(own.slice(1)) : own === from;
+  return own.startsWith("*@") ? !exact && from.endsWith(own.slice(1)) : own === from;
 }
 
 function listOf(responses: readonly MethodResponse[], name: string): Record<string, unknown>[] {
   const found = responses.find(([n]) => n === name)?.[1].list;
   if (!Array.isArray(found)) throw new JmapError(`no ${name} response`);
   return found.filter(isRecord);
+}
+
+function identitiesOf(responses: readonly MethodResponse[]): Identity[] {
+  return listOf(responses, "Identity/get").flatMap(({ email, id, name }) =>
+    typeof email === "string" && typeof id === "string"
+      ? [{ email, id, name: typeof name === "string" ? name : null }]
+      : [],
+  );
 }
 
 /** `record[key]` when it is the record's own: an id may be spelled like a member of Object.prototype. */
@@ -241,7 +263,10 @@ function read(
     const filed = saveSent
       ? own(args.updated, draft.id) !== undefined
       : Array.isArray(args.destroyed) && args.destroyed.includes(draft.id);
-    return { leftover: null, outcome: { filed, kind: "accepted" } };
+    return {
+      leftover: null,
+      outcome: { emailId: draft.id, filed, kind: "accepted", submissionId: submission.id },
+    };
   }
   // Something was filed, so something was sent, whatever the rest says.
   if (submission.kind !== "refused" || submission.reason === null || filing !== undefined) {
@@ -298,20 +323,36 @@ export const openJmapSend: JmapSendSessionFactory = async (account, options) => 
 
   return {
     accountId,
-    async send(message, { beforeSubmit, saveSent }) {
+    async listIdentities() {
+      return identitiesOf(await transport.call([["Identity/get", { accountId, ids: null }, "i"]]));
+    },
+    async send(message, { beforeSubmit, exactIdentity = false, saveSent }) {
       if (used) throw new JmapError("a send session sends once");
       used = true;
       const messageId = bare(message.messageId);
       if (messageId === null) throw new JmapError("the message has no usable Message-ID");
+      let total = 0;
+      for (const { bytes, cid } of message.attachments) {
+        if (cid !== undefined && (!MESSAGE_ID.test(cid) || !/^[!-~]+$/.test(cid))) {
+          throw new JmapError("invalid attachment Content-ID");
+        }
+        if (transport.maxSizeUpload !== null && bytes.byteLength > transport.maxSizeUpload) {
+          return { kind: "rejected", reason: "upload-limit" };
+        }
+        total += bytes.byteLength;
+      }
+      if (
+        transport.maxSizeAttachmentsPerEmail !== null &&
+        total > transport.maxSizeAttachmentsPerEmail
+      ) {
+        return { kind: "rejected", reason: "attachment-limit" };
+      }
       const answers = await transport.call([
         ["Identity/get", { accountId, ids: null }, "i"],
         ["Mailbox/get", { accountId, ids: null, properties: ["id", "role"] }, "m"],
       ]);
-      const identities = listOf(answers, "Identity/get").filter(
-        (entry): entry is { email: string; id: string } =>
-          typeof entry.id === "string" &&
-          typeof entry.email === "string" &&
-          covers(entry.email, message.from.email),
+      const identities = identitiesOf(answers).filter(({ email }) =>
+        covers(email, message.from.email, exactIdentity),
       );
       // The address as it is spelled, then in another case, then one that
       // covers its whole domain.
@@ -333,9 +374,21 @@ export const openJmapSend: JmapSendSessionFactory = async (account, options) => 
       if (saveSent && sent === null) return { kind: "rejected", reason: "no-sent-mailbox" };
 
       const attachments: Record<string, unknown>[] = [];
-      for (const { bytes, name, type } of message.attachments) {
-        const blobId = await transport.upload(bytes, type, options.uploadTimeoutMs ?? 120_000);
-        attachments.push({ blobId, disposition: "attachment", name, type: mediaType(type) });
+      for (const { bytes, cid, name, type } of message.attachments) {
+        try {
+          const blobId = await transport.upload(bytes, type, options.uploadTimeoutMs ?? 120_000);
+          attachments.push({
+            blobId,
+            name,
+            type: mediaType(type),
+            ...(cid === undefined ? { disposition: "attachment" } : { cid, disposition: "inline" }),
+          });
+        } catch (error) {
+          if (error instanceof JmapError && error.status === 413) {
+            return { kind: "rejected", reason: "upload-limit" };
+          }
+          throw error;
+        }
       }
       const refused = beforeSubmit === undefined ? null : await beforeSubmit();
       if (refused !== null) return { kind: "rejected", reason: refused };

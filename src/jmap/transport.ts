@@ -11,9 +11,14 @@ import type { JmapAccount, JmapCall, JmapCallSink } from "./account.ts";
 export class JmapError extends Error {
   readonly code = "JMAP_ERROR";
 
-  constructor(reason: string) {
+  readonly status?: number;
+  readonly type?: string;
+
+  constructor(reason: string, status?: number, type?: string) {
     super(`jmap error: ${reason}`);
     this.name = "JmapError";
+    this.status = status;
+    this.type = type;
   }
 }
 
@@ -28,7 +33,10 @@ interface SessionResource {
   readonly eventSourceUrl: string | null;
   /** The most ids one `/get` may ask for; null when the server names no limit. */
   readonly maxObjectsInGet: number | null;
+  readonly maxSizeUpload: number | null;
+  readonly maxSizeAttachmentsPerEmail: number | null;
   readonly maySubmit: boolean;
+  readonly maxSizeRequest: number | null;
   readonly uploadUrl: string | null;
 }
 
@@ -51,7 +59,8 @@ export interface Transport {
   readonly accountId: string;
   /** The most ids one `/get` may ask for; null when the server names no limit. */
   readonly maxObjectsInGet: number | null;
-  /** Whether the token may submit mail for this account. */
+  readonly maxSizeUpload: number | null;
+  readonly maxSizeAttachmentsPerEmail: number | null;
   readonly maySubmit: boolean;
   call(calls: readonly MethodCall[]): Promise<readonly MethodResponse[]>;
   download(blobId: string, type: string): Promise<Buffer | null>;
@@ -103,9 +112,41 @@ function pushedStates(
   return { greeting: event.type === "connect", states: isRecord(states) ? states : {} };
 }
 
-/** An error type as RFC 8620 spells one; any other text could quote mail, so it is not repeated. */
-function errorType(type: unknown): string {
-  return typeof type === "string" && /^[A-Za-z]{1,40}$/.test(type) ? type : "unknown";
+const ERROR_TYPES = new Set([
+  "accountNotFound",
+  "accountNotSupportedByMethod",
+  "accountReadOnly",
+  "forbidden",
+  "invalidArguments",
+  "invalidResultReference",
+  "requestTooLarge",
+  "serverFail",
+  "serverUnavailable",
+  "stateMismatch",
+  "unknownMethod",
+  "cannotCalculateChanges",
+  "tooManyChanges",
+  "unsupportedFilter",
+  "unsupportedSort",
+  "anchorNotFound",
+]);
+
+function errorType(type: unknown): string | undefined {
+  if (type === "urn:ietf:params:jmap:error:limit") return "request-limit";
+  return typeof type === "string" && ERROR_TYPES.has(type) ? type : undefined;
+}
+
+async function httpError(response: Response, operation: string): Promise<JmapError> {
+  const body: unknown = await response.json().catch(() => null);
+  return new JmapError(
+    `${operation} answered ${response.status}`,
+    response.status,
+    isRecord(body) ? errorType(body.type) : undefined,
+  );
+}
+
+function byteLimit(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -223,7 +264,8 @@ function parseSession(body: unknown, sessionUrl: string): SessionResource {
   const accounts = isRecord(body.accounts) ? body.accounts : {};
   const own = Object.hasOwn(accounts, primary) ? accounts[primary] : undefined;
   const able = isRecord(own) ? own.accountCapabilities : undefined;
-  const { maxObjectsInGet } = body.capabilities[CORE];
+  const { maxObjectsInGet, maxSizeRequest, maxSizeUpload } = body.capabilities[CORE];
+  const mail = isRecord(able) ? able[MAIL] : undefined;
   return {
     accountId: primary,
     apiUrl: body.apiUrl,
@@ -235,7 +277,15 @@ function parseSession(body: unknown, sessionUrl: string): SessionResource {
       maxObjectsInGet > 0
         ? maxObjectsInGet
         : null,
-    maySubmit: SUBMISSION in body.capabilities && isRecord(able) && SUBMISSION in able,
+    maxSizeRequest: byteLimit(maxSizeRequest),
+    maxSizeUpload: byteLimit(maxSizeUpload),
+    maxSizeAttachmentsPerEmail: isRecord(mail) ? byteLimit(mail.maxSizeAttachmentsPerEmail) : null,
+    maySubmit:
+      isRecord(body.capabilities[MAIL]) &&
+      isRecord(body.capabilities[SUBMISSION]) &&
+      isRecord(mail) &&
+      isRecord(able) &&
+      isRecord(able[SUBMISSION]),
     uploadUrl,
   };
 }
@@ -313,15 +363,17 @@ export async function openTransport(
   };
 
   const session = await exchange(account.sessionUrl, { headers: headers() }, async (response) => {
-    if (!response.ok) throw new JmapError(`the session request answered ${response.status}`);
+    if (!response.ok) throw await httpError(response, "the session request");
     return parseSession(await response.json(), account.sessionUrl);
   });
 
   const using = [CORE, MAIL, ...capabilities];
   let requests = 0;
+  const serialize = (calls: readonly MethodCall[]) => JSON.stringify({ methodCalls: calls, using });
   const post = <T>(
     calls: readonly MethodCall[],
     read: (response: Response) => Promise<T>,
+    body = serialize(calls),
   ): Promise<T> => {
     requests += 1;
     for (const [name, args] of calls) sink(recordCall(name, args, requests));
@@ -329,7 +381,7 @@ export async function openTransport(
       session.apiUrl,
       {
         headers: { ...headers(), "content-type": "application/json" },
-        post: JSON.stringify({ methodCalls: calls, using }),
+        post: body,
       },
       read,
     );
@@ -338,34 +390,50 @@ export async function openTransport(
   return {
     accountId: session.accountId,
     maxObjectsInGet: session.maxObjectsInGet,
+    maxSizeAttachmentsPerEmail: session.maxSizeAttachmentsPerEmail,
+    maxSizeUpload: session.maxSizeUpload,
     maySubmit: session.maySubmit,
     async call(calls) {
       const body = await post(calls, async (response): Promise<unknown> => {
-        if (!response.ok) throw new JmapError(`the API answered ${response.status}`);
+        if (!response.ok) throw await httpError(response, "the API");
         return response.json();
       });
       return responsesOf(body).map((entry) => {
         const response = parseResponse(entry);
         if (response[0] === "error") {
-          throw new JmapError(`method error ${errorType(response[1].type)}`);
+          const type = errorType(response[1].type);
+          throw new JmapError(`method error ${type ?? "unknown"}`, undefined, type);
         }
         return response;
       });
     },
     async submit(calls) {
       try {
-        return await post(calls, async (response): Promise<SubmitAnswer> => {
-          const body: unknown = await response.json();
-          if (response.ok) {
-            return { kind: "answered", responses: responsesOf(body).map(parseMatched) };
-          }
-          const turnedDown = response.status >= 400 && response.status < 500;
-          const problem =
-            turnedDown && isRecord(body) && typeof body.type === "string"
-              ? NOT_RUN.exec(body.type)?.[1]
-              : undefined;
-          return problem === undefined ? { kind: "unknown" } : { kind: "refused", reason: problem };
-        });
+        const payload = serialize(calls);
+        if (
+          session.maxSizeRequest !== null &&
+          Buffer.byteLength(payload) > session.maxSizeRequest
+        ) {
+          return { kind: "refused", reason: "request-limit" };
+        }
+        return await post(
+          calls,
+          async (response): Promise<SubmitAnswer> => {
+            const body: unknown = await response.json();
+            if (response.ok) {
+              return { kind: "answered", responses: responsesOf(body).map(parseMatched) };
+            }
+            const turnedDown = response.status >= 400 && response.status < 500;
+            const problem =
+              turnedDown && isRecord(body) && typeof body.type === "string"
+                ? NOT_RUN.exec(body.type)?.[1]
+                : undefined;
+            return problem === undefined
+              ? { kind: "unknown" }
+              : { kind: "refused", reason: problem === "limit" ? "request-limit" : problem };
+          },
+          payload,
+        );
       } catch {
         return { kind: "unknown" };
       }
@@ -380,7 +448,7 @@ export async function openTransport(
           post: new Uint8Array(bytes),
         },
         async (response) => {
-          if (!response.ok) throw new JmapError(`an upload answered ${response.status}`);
+          if (!response.ok) throw await httpError(response, "an upload");
           const stored: unknown = await response.json();
           if (!isRecord(stored) || typeof stored.blobId !== "string") {
             throw new JmapError("an upload answer names no blob");
