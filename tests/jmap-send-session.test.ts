@@ -4,7 +4,7 @@
  * the answer is lost.
  */
 
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import {
   findJmapSendViolation,
   type JmapCall,
@@ -46,6 +46,7 @@ async function send(
   server: FakeServer,
   options: {
     beforeSubmit?: () => Promise<string | null>;
+    exactIdentity?: boolean;
     message?: Partial<JmapSendMessage>;
     saveSent?: boolean;
     timeoutMs?: number;
@@ -59,7 +60,11 @@ async function send(
   try {
     const outcome = await session.send(
       { ...message, ...options.message },
-      { beforeSubmit: options.beforeSubmit, saveSent: options.saveSent ?? true },
+      {
+        beforeSubmit: options.beforeSubmit,
+        exactIdentity: options.exactIdentity,
+        saveSent: options.saveSent ?? true,
+      },
     );
     return { calls: record.calls, outcome };
   } finally {
@@ -76,7 +81,12 @@ it("sends a message with a file once and keeps one copy in Sent", async () => {
   const { outcome } = await send(server, {
     message: { attachments: [{ bytes, name: "Plan – März.pdf", type: "application/pdf" }] },
   });
-  expect(outcome).toEqual({ filed: true, kind: "accepted" });
+  expect(outcome).toEqual({
+    emailId: "made-1",
+    filed: true,
+    kind: "accepted",
+    submissionId: "sub-1",
+  });
   expect(server.submissions).toHaveLength(1);
   const [submission] = server.submissions;
   expect(submission?.identityId).toBe("id-own");
@@ -115,12 +125,157 @@ it("sends a message with a file once and keeps one copy in Sent", async () => {
   expect(server.emails.get("other")).toEqual(invented("other"));
 });
 
+const pdf = { bytes: Buffer.from("pdf"), name: "invoice.pdf", type: "application/pdf" };
+const logo = {
+  bytes: Buffer.from("logo"),
+  cid: "business-logo@invoicing",
+  name: "logo.png",
+  type: "image/png",
+};
+
+it("sends an inline logo with an ordinary file at both byte limits", async () => {
+  const server = await start({ maxSizeUpload: 4, maxSizeAttachmentsPerEmail: 7 });
+  await send(server, { message: { attachments: [pdf, logo] } });
+  expect(server.submissions[0]?.email.attachments).toEqual([
+    { blobId: "up-1", disposition: "attachment", name: pdf.name, type: pdf.type },
+    { blobId: "up-2", disposition: "inline", cid: logo.cid, name: logo.name, type: logo.type },
+  ]);
+});
+
+it.each(["", "logo", "a b@c", "a\x00@b", "a@b\r\n", "<a@b>"])(
+  "checks Content-ID %j before any upload",
+  async (cid) => {
+    const server = await start();
+    await expect(
+      send(server, { message: { attachments: [pdf, { ...logo, cid }] } }),
+    ).rejects.toThrow("Content-ID");
+    expect(server.blobs.size).toBe(0);
+  },
+);
+
+it.each([
+  [{ maxSizeUpload: 3 }, "upload-limit"],
+  [{ maxSizeAttachmentsPerEmail: 6 }, "attachment-limit"],
+  [{ sendFault: { at: "upload-limit" } }, "upload-limit"],
+] as const)("rejects oversized files for %o", async (options, reason) => {
+  const server = await start(options);
+  const { outcome } = await send(server, { message: { attachments: [pdf, logo] } });
+  expect(outcome).toEqual({ kind: "rejected", reason });
+  expect(server.blobs.size).toBe(0);
+  expect(server.submissions).toEqual([]);
+});
+
+it("checks the exact UTF-8 request size before recording or submitting it", async () => {
+  const options = { message: { subject: "月" } };
+  let size = 0;
+  await send(
+    await start({
+      onSubmit: (body) => {
+        size = Buffer.byteLength(body);
+      },
+    }),
+    options,
+  );
+  expect(size).toBeGreaterThan(0);
+  expect((await send(await start({ maxSizeRequest: size }), options)).outcome.kind).toBe(
+    "accepted",
+  );
+  const server = await start({ maxSizeRequest: size - 1 });
+  const beforeSubmit = vi.fn(async () => null);
+  const { calls, outcome } = await send(server, { ...options, beforeSubmit });
+  expect(beforeSubmit).not.toHaveBeenCalled();
+  expect(outcome).toEqual({ kind: "rejected", reason: "request-limit" });
+  expect(calls).toHaveLength(2);
+  expect(server.submissions).toEqual([]);
+});
+
+it("allows only the sender's own address in exact mode, ignoring case", async () => {
+  const wildcard = { id: "domain", email: "*@work.example" };
+  const server = await start({ identities: [wildcard] });
+  expect((await send(server, { exactIdentity: true })).outcome).toEqual({
+    kind: "rejected",
+    reason: "no-identity",
+  });
+  expect(server.submissions).toEqual([]);
+  const matching = await start({
+    identities: [wildcard, { id: "own", email: message.from.email.toUpperCase() }],
+  });
+  await send(matching, { exactIdentity: true });
+  expect(matching.submissions[0]?.identityId).toBe("own");
+});
+
+it("lists sender identities without consuming the send", async () => {
+  const own = { id: "own", name: "Kevin", email: message.from.email };
+  const alias = { id: "alias", email: "alias@example.test" };
+  const server = await start({ identities: [own, alias] });
+  const record = jmapCallSink();
+  const session = await openJmapSend(
+    { name: "work", sessionUrl: server.sessionUrl, token: { reveal: () => SEND_TOKEN } },
+    { sink: record.sink },
+  );
+  try {
+    expect(await session.listIdentities()).toEqual([own, { ...alias, name: null }]);
+    expect(server.log.map(([name]) => name)).toEqual(["Identity/get"]);
+    expect((await session.send(message, { saveSent: true })).kind).toBe("accepted");
+    expect(findJmapSendViolation(record.calls)).toBeNull();
+  } finally {
+    await session.close();
+  }
+});
+
+it.each(["/session", "/api", "/upload/acc/"] as const)(
+  "exposes only known HTTP error types at %s",
+  async (path) => {
+    for (const [status, type, expected] of [
+      [401, "Sensitive", undefined],
+      [500, "serverFail", "serverFail"],
+      [400, "urn:ietf:params:jmap:error:limit", "request-limit"],
+    ] as const) {
+      const server = await start({ httpFailure: { path, status, type } });
+      const sending = send(server, { message: { attachments: [pdf] } });
+      await expect(sending).rejects.toMatchObject({ status, type: expected });
+      await expect(sending).rejects.not.toThrow(/Sensitive|sender@example/);
+      expect(server.submissions).toEqual([]);
+    }
+  },
+);
+
+it.each(["serverFail", "serverPartialFail"])("reports %s before submission", async (type) => {
+  const server = await start({ identityError: type });
+  await expect(send(server)).rejects.toMatchObject({ type });
+});
+
+it.each(["mail", "submission"] as const)(
+  "refuses malformed %s account capabilities",
+  async (malformedAccountCapability) => {
+    const server = await start({ malformedAccountCapability });
+    await expect(send(server)).rejects.toThrow("may not send");
+    expect(server.log).toEqual([]);
+  },
+);
+
+it("propagates a beforeSubmit error and sends nothing", async () => {
+  const server = await start();
+  const error = new Error("cancel");
+  const beforeSubmit = vi.fn(async () => {
+    throw error;
+  });
+  await expect(send(server, { beforeSubmit })).rejects.toBe(error);
+  expect(beforeSubmit).toHaveBeenCalledTimes(1);
+  expect(server.submissions).toEqual([]);
+});
+
 it("keeps no copy when none is wanted", async () => {
   const server = await start({
     mailboxes: [{ id: "drafts", name: "Drafts", role: "drafts" }],
   });
   const { outcome } = await send(server, { saveSent: false });
-  expect(outcome).toEqual({ filed: true, kind: "accepted" });
+  expect(outcome).toEqual({
+    emailId: "made-1",
+    filed: true,
+    kind: "accepted",
+    submissionId: "sub-1",
+  });
   expect(server.submissions).toHaveLength(1);
   expect(server.emails.size).toBe(0);
 });
@@ -298,7 +453,12 @@ it.each([
     rewriteAnswer: () => [madeIt, sentIt, ["Email/set", { accountId: "acc", ...filing }, "s"]],
   });
   const { outcome } = await send(server, { saveSent });
-  expect(outcome).toEqual({ filed: false, kind: "accepted" });
+  expect(outcome).toEqual({
+    emailId: "made-1",
+    filed: false,
+    kind: "accepted",
+    submissionId: "sub-1",
+  });
 });
 
 it.each<[string, Partial<Parameters<typeof invented>[1]>]>([
@@ -347,7 +507,12 @@ it("sends nothing without a usable Message-ID", async () => {
 it("says when the message left but its copy stayed in Drafts", async () => {
   const server = await start({ sendFault: { at: "filing" } });
   const { outcome } = await send(server);
-  expect(outcome).toEqual({ filed: false, kind: "accepted" });
+  expect(outcome).toEqual({
+    emailId: "made-1",
+    filed: false,
+    kind: "accepted",
+    submissionId: "sub-1",
+  });
   expect(server.submissions).toHaveLength(1);
   expect(madeOnServer(server)).toHaveLength(1);
 });

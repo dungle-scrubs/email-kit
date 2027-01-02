@@ -126,12 +126,27 @@ export async function startFakeJmap(options: {
   readonly stallSendAnswer?: boolean;
   /** The most ids one Email/get may ask for, told in the session and held to. */
   readonly maxObjectsInGet?: number;
+  readonly httpFailure?: {
+    readonly path: "/session" | "/api" | "/upload/acc/";
+    readonly status: number;
+    readonly type: string;
+  };
+  readonly malformedAccountCapability?: "mail" | "submission";
+  readonly identityError?: string;
+  readonly maxSizeRequest?: number;
+  readonly maxSizeUpload?: number;
+  readonly maxSizeAttachmentsPerEmail?: number;
+  readonly onSubmit?: (body: string) => void;
   /** Always say there are more changes: from the same state, or from one further on. */
   readonly endlessChanges?: "moving" | "stuck";
   /** Answer every Email/set update or destroy with this refusal, or with nothing for the id. */
   readonly refuseSet?: { readonly type: string } | "silent";
   /** The addresses the send token may send as; one invented address by default. */
-  readonly identities?: readonly { readonly id: string; readonly email: string }[];
+  readonly identities?: readonly {
+    readonly id: string;
+    readonly email: string;
+    readonly name?: string;
+  }[];
   /**
    * What goes wrong with a send: a refusal of the message or of its
    * submission, a method error, an HTTP status before or after everything
@@ -147,7 +162,15 @@ export async function startFakeJmap(options: {
         readonly problem?: string;
         readonly after?: boolean;
       }
-    | { readonly at: "answer" | "filing" | "redirect" | "upload" | "upload-account" };
+    | {
+        readonly at:
+          | "answer"
+          | "filing"
+          | "redirect"
+          | "upload"
+          | "upload-account"
+          | "upload-limit";
+      };
   /** Changes what a send is answered, after everything ran. */
   readonly rewriteAnswer?: (responses: unknown[]) => unknown[];
 }): Promise<FakeServer> {
@@ -387,7 +410,10 @@ export async function startFakeJmap(options: {
         { accountId: "acc", created: { [key]: { id: `sub-${submissions.length}` } } },
       ];
     },
-    "Identity/get": () => ["Identity/get", { list: identities }],
+    "Identity/get": () =>
+      options.identityError
+        ? ["error", { type: options.identityError }]
+        : ["Identity/get", { list: identities }],
     "Mailbox/get": () => [
       "Mailbox/get",
       {
@@ -430,6 +456,12 @@ export async function startFakeJmap(options: {
       return;
     }
     const url = new URL(req.url ?? "/", base);
+    const failure = options.httpFailure;
+    if (failure?.path === url.pathname) {
+      res.writeHead(failure.status, { "content-type": "application/problem+json" });
+      res.end(JSON.stringify({ type: failure.type, detail: "sender@example.test" }));
+      return;
+    }
     if (url.pathname === "/session") {
       res.setHeader("content-type", "application/json");
       res.end(
@@ -437,17 +469,28 @@ export async function startFakeJmap(options: {
           accounts: {
             acc: {
               accountCapabilities: {
-                "urn:ietf:params:jmap:mail": {},
-                ...(maySend(req) ? { "urn:ietf:params:jmap:submission": {} } : {}),
+                "urn:ietf:params:jmap:mail":
+                  options.malformedAccountCapability === "mail"
+                    ? []
+                    : {
+                        maxSizeAttachmentsPerEmail: options.maxSizeAttachmentsPerEmail,
+                      },
+                ...(maySend(req)
+                  ? {
+                      "urn:ietf:params:jmap:submission":
+                        options.malformedAccountCapability === "submission" ? "bad" : {},
+                    }
+                  : {}),
               },
             },
           },
           apiUrl: `${base}/api`,
           capabilities: {
-            "urn:ietf:params:jmap:core":
-              options.maxObjectsInGet === undefined
-                ? {}
-                : { maxObjectsInGet: options.maxObjectsInGet },
+            "urn:ietf:params:jmap:core": {
+              maxObjectsInGet: options.maxObjectsInGet,
+              maxSizeRequest: options.maxSizeRequest,
+              maxSizeUpload: options.maxSizeUpload,
+            },
             "urn:ietf:params:jmap:mail": {},
             ...(maySend(req) ? { "urn:ietf:params:jmap:submission": {} } : {}),
           },
@@ -478,6 +521,7 @@ export async function startFakeJmap(options: {
           using: string[];
         };
         const sends = parsed.methodCalls.some(([name]) => name === "EmailSubmission/set");
+        if (sends) options.onSubmit?.(body);
         const answerStatus = () => {
           if (fault?.at !== "http") return;
           res.writeHead(fault.status, { "content-type": "application/problem+json" });
@@ -529,6 +573,11 @@ export async function startFakeJmap(options: {
       const chunks: Buffer[] = [];
       req.on("data", (chunk: Buffer) => chunks.push(chunk));
       req.on("end", () => {
+        if (fault?.at === "upload-limit") {
+          res.writeHead(413);
+          res.end();
+          return;
+        }
         const bytes = Buffer.concat(chunks);
         const blobId = `up-${blobs.size + 1}`;
         const type = String(req.headers["content-type"]);

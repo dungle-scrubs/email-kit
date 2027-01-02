@@ -26,6 +26,7 @@ export { findJmapSendViolation } from "./send-audit.ts";
 export type {
   JmapSendAddress,
   JmapSendAttachment,
+  JmapSendIdentity,
   JmapSendMessage,
   JmapSendOutcome,
   JmapSendSession,
