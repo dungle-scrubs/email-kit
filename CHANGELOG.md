@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.0](https://github.com/dungle-scrubs/email-kit/compare/email-v0.13.2...email-v0.14.0) (2027-01-02)
+
+
+### Features
+
+* send inline attachments and return Fastmail receipt IDs ([#21](https://github.com/dungle-scrubs/email-kit/issues/21)) ([fe36f6b](https://github.com/dungle-scrubs/email-kit/commit/fe36f6b03e28742fa39e2b2954fabefcf9632758))
+
 ## [0.13.2](https://github.com/dungle-scrubs/email-kit/compare/email-v0.13.1...email-v0.13.2) (2026-12-31)
 
 
